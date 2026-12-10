@@ -509,7 +509,7 @@ static void header_write(uint16_t *rgb, int w, int nch, float maxv, const Zephyr
         for (int yy = 0; yy < ZY_HEADER_H; ++yy)
             for (int xx = 0; xx < 16; ++xx) {
                 uint16_t *px = rgb + ((size_t)yy * w + 30 * 16 + xx) * (size_t)nch;
-                int miscv = ((p->gate_mode & 128) ? 128 : 0) | ((p->gate_mode & 256) ? 64 : 0) | ((p->gate_mode & 512) ? 32 : 0);
+                int miscv = ((p->gate_mode & 128) ? 128 : 0) | ((p->gate_mode & 256) ? 64 : 0) | ((p->gate_mode & 512) ? 32 : 0) | ((p->gate_mode & 1024) ? 5 : 0); /* low nibble: basin window code (5=50dB) */
                 uint16_t mv = (uint16_t)(miscv * sc + 0.5f);
                 px[0] = px[1] = px[2] = mv;
             }
@@ -557,7 +557,7 @@ static int header_read(const uint16_t *rgb, int w, int nch, float maxv, ZephyrPa
         p->pred = (f2 & 2) ? 1 : 0;
         p->alpha_mode = (f2 & 4) ? 1 : 0;
         p->channels = (f2 & 8) ? 4 : 3;
-        p->gate_mode = ((f2 & 16) ? 1 : 0) | ((f2 & 32) ? 2 : 0) | ((f2 & 64) ? 4 : 0) | ((f2 & 128) ? 8 : 0) | ((vals[9] & 2) ? 16 : 0) | ((vals[9] & 8) ? 32 : 0) | ((vals[9] & 4) ? 64 : 0) | ((misc31 & 128) ? 128 : 0) | ((misc31 & 64) ? 256 : 0) | ((misc31 & 32) ? 512 : 0);
+        p->gate_mode = ((f2 & 16) ? 1 : 0) | ((f2 & 32) ? 2 : 0) | ((f2 & 64) ? 4 : 0) | ((f2 & 128) ? 8 : 0) | ((vals[9] & 2) ? 16 : 0) | ((vals[9] & 8) ? 32 : 0) | ((vals[9] & 4) ? 64 : 0) | ((misc31 & 128) ? 128 : 0) | ((misc31 & 64) ? 256 : 0) | ((misc31 & 32) ? 512 : 0) | (((misc31 & 15) == 5) ? 1024 : 0);
     }
     return 1;
 }
@@ -630,6 +630,8 @@ static int encode_core(const ZephyrParams *p_in, const float *samples, size_t n,
 
     float basin_peak_db[16];
     for (int k = 0; k < 16; ++k) basin_peak_db[k] = -140.0f;
+    if (p.gate_mode & 1024) p.gate_mode |= 4; /* readability pack implies basin-norm */
+    float basin_win = (p.gate_mode & 1024) ? 50.0f : 100.0f;
     for (int k = 0; k < nb; ++k) {
         int y0, y1, b0, b1;
         if (p.legacy) {
@@ -722,6 +724,10 @@ static int encode_core(const ZephyrParams *p_in, const float *samples, size_t n,
                 }
                 if (pk > 0.0f) pk = 0.0f;
                 if (pk < -ZY_DB_RANGE) pk = -ZY_DB_RANGE;
+                /* readability guard: magnitudes are gmax-normalized (global peak
+                   = 0 dB), so bands peaking under -60 dB stay dark instead of
+                   stretching their noise floor to full scale */
+                if ((p.gate_mode & 1024) && pk < -60.0f) pk = -60.0f;
                 basin_peak_db[k] = pk;
             }
             for (int r = 0; r < bh; ++r)
@@ -736,7 +742,7 @@ static int encode_core(const ZephyrParams *p_in, const float *samples, size_t n,
                     float co = hyp > 1e-12f ? dc[di] / hyp : 1.0f;
                     uint16_t *px = rgb_out + ((size_t)(y0 + r) * p.res + ZY_SIDE_W + tt) * nch;
                     float dbn = (p.gate_mode & 4)
-                        ? clampf((db - basin_peak_db[k] + 100.0f) / 100.0f, 0.0f, 1.0f)
+                        ? clampf((db - basin_peak_db[k] + basin_win) / basin_win, 0.0f, 1.0f)
                         : clampf((db + ZY_DB_RANGE) / ZY_DB_RANGE, 0.0f, 1.0f);
                     float rn = (p.gate_mode & 1) ? sqrtf(dbn) : dbn; /* gamma-balanced R: codec visual balance */
                     float gg = (p.gate_mode & 2) ? clampf((db + 100.0f) / 40.0f, 0.0f, 1.0f) : 1.0f;
@@ -785,7 +791,7 @@ static int encode_core(const ZephyrParams *p_in, const float *samples, size_t n,
                     px[1] = (uint16_t)(clampf(gg * (s * 0.5f + 0.5f), 0.0f, 1.0f) * maxv + 0.5f);
                     px[2] = (uint16_t)(clampf(gg * (co * 0.5f + 0.5f), 0.0f, 1.0f) * maxv + 0.5f);
                     }
-                    if (nch == 4) {
+                    if (nch == 4 && !(p.gate_mode & 32)) {
                         float resid = 1.0f;
                         if (p.alpha_mode && p.depth == 8) {
                             float step = ZY_DB_RANGE / 255.0f;
@@ -1088,6 +1094,15 @@ static int decode_core(const ZephyrParams *p_in, const uint16_t *rgb, float *sam
     /* basin-norm inverse offsets (header blocks 11..): dbn_eff = dbn + off[k] */
     float basin_off[16];
     for (int k = 0; k < 16; ++k) basin_off[k] = 0.0f;
+    float basin_win_dec = 100.0f;
+    {   /* block30 low nibble: basin window code 5 = 50 dB (gate1024) */
+        float sc2 = maxv / 255.0f; float sum30 = 0.0f;
+        for (int yy = 0; yy < ZY_HEADER_H; ++yy)
+            for (int xx = 0; xx < 16; ++xx)
+                sum30 += (float)rgb[((size_t)yy * p.res + 30 * 16 + xx) * (size_t)nch];
+        int mv30 = (int)(sum30 / (ZY_HEADER_H * 16) / sc2 + 0.5f);
+        if ((mv30 & 15) == 5) basin_win_dec = 50.0f;
+    }
     if ((p.gate_mode & 4) && hdr_ok)
         for (int k = 0; k < nb && k < 16; ++k) {
             const uint16_t *px = rgb + ((size_t)8 * p.res + (11 + k) * 16 + 8) * (size_t)nch;
@@ -1187,7 +1202,7 @@ static int decode_core(const ZephyrParams *p_in, const uint16_t *rgb, float *sam
                     }
                     if (p.gate_mode & 1) dbn = dbn * dbn; /* gamma inverse */
                     if (imgp3 && !(p.gate_mode & 32)) dbn = clampf(dbn + (imgp3[ii] - 0.5f) / 255.0f, 0.0f, 1.0f);
-                    if (p.gate_mode & 4) dbn = clampf(dbn * (100.0f / ZY_DB_RANGE) + basin_off[k], 0.0f, 1.0f); /* basin-norm inverse: 100 dB window under basin peak */
+                    if (p.gate_mode & 4) dbn = clampf(dbn * (basin_win_dec / ZY_DB_RANGE) + basin_off[k], 0.0f, 1.0f); /* basin-norm inverse: window under basin peak */
                     float m = powf(10.0f, (dbn * ZY_DB_RANGE - ZY_DB_RANGE) / 20.0f);
                     float s, co;
                     if (p.gate_mode & 64) { s = 0.0f; co = 1.0f; }

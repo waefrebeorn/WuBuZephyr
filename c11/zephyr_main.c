@@ -393,7 +393,7 @@ static int do_test(void)
         free(rgb);
     }
     {
-        struct { const char *label; int depth, channels, pred, alpha, gate; } gc[9] = {
+        struct { const char *label; int depth, channels, pred, alpha, gate; } gc[10] = {
             {"v2 depth16 @512", 16, 3, 0, 0, 0},
             {"v2 rgba+resid @512", 8, 4, 0, 1, 0},
             {"v2 pred+16 @512", 16, 3, 1, 0, 0},
@@ -403,8 +403,9 @@ static int do_test(void)
             {"v2 basin only @512", 8, 3, 0, 0, 4},
             {"v2 flip+basin+gate", 8, 3, 0, 0, 14},
             {"v2 flip only @512", 8, 3, 0, 0, 8},
+            {"v2 thermal+16 @512", 16, 4, 0, 0, 32},
         };
-        for (int ci = 0; ci < 9; ++ci) {
+        for (int ci = 0; ci < 10; ++ci) {
             ZephyrParams p; zephyr_default_params(&p);
             p.res = 512; p.depth = gc[ci].depth; p.channels = gc[ci].channels;
             p.pred = gc[ci].pred; p.alpha_mode = gc[ci].alpha; p.gate_mode = gc[ci].gate;
