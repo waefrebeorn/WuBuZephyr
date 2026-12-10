@@ -144,6 +144,9 @@ composite tiers by design — spectral envelope is the payload):
 | grey flagship 3168x1960 | 1.0 | PNG | 0.207 |
 | grey flagship | 1.0 | JPEG q82 4:2:0 (1.21MB) | 0.213 |
 | grey flagship | 0.5 (1584x980) | JPEG q82 4:2:0 (362KB) | 0.260 |
+| grey flagship | 0.25 (792x490) | JPEG q82 4:2:0 (106KB) | 0.258 |
+| print flagship res384 | 1.0 photo | simulated phone photo rectified | 0.371 |
+| print res384 harsh | 1.0 photo | rotation/gamma/noise/squash sims | 0.62-0.65 |
 | grey cascade 3168x1960 | 1.0 | PNG / JPEG420 | 0.434 / 0.430 |
 | cascade sliver-fixed | 1.0 | PNG | 0.498 |
 | cascade sliver-fixed | 0.25 (792x490) | JPEG q82 4:2:0 | 0.419 (full coverage) |

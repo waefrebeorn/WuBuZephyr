@@ -204,7 +204,7 @@ iterations), `--dur 8` (8 s tiles). Full variety catalog:
 `docs/CATALOG.md`. Research: `docs/RESEARCH.md`, `docs/RESEARCH_100.md`,
 transport/cram laws: `docs/IMAGE_COMPRESSION.md`.
 
-## Current state (measured, catalog rows 25-57)
+## Current state (measured, catalog rows 25-70)
 
 Every v2 tile now carries **vision furniture** in decoder-free zones
 (zero measured damage: test SNRs and legacy bytes identical):
