@@ -586,10 +586,18 @@ static void shape_recurse(ShapeLeaf *lv, int *n, int cap, int x, int y, int w, i
        crossing the whole canvas, cuts never align into a grid). */
     if (w >= h) {
         int w1 = (int)((double)w / PHI);           /* strip width */
+        if (w - w1 < 170) {                        /* remainder sliver: keep whole */
+            if (*n < cap) { lv[*n].x = x; lv[*n].y = y; lv[*n].w = w; lv[*n].h = h; (*n)++; }
+            return;
+        }
         if (*n < cap) { lv[*n].x = x; lv[*n].y = y; lv[*n].w = w1; lv[*n].h = h; (*n)++; }
         shape_recurse(lv, n, cap, x + w1, y, w - w1, h, depth + 1);
     } else {
         int h1 = (int)((double)h / PHI);           /* strip height */
+        if (h - h1 < 170) {
+            if (*n < cap) { lv[*n].x = x; lv[*n].y = y; lv[*n].w = w; lv[*n].h = h; (*n)++; }
+            return;
+        }
         if (*n < cap) { lv[*n].x = x; lv[*n].y = y; lv[*n].w = w; lv[*n].h = h1; (*n)++; }
         shape_recurse(lv, n, cap, x, y + h1, w, h - h1, depth + 1);
     }
@@ -603,6 +611,14 @@ static void spiral_cells(ShapeLeaf *lv, int *n, int cap, int x, int y, int w, in
     if (*n >= cap) return;
     int m = w < h ? w : h;
     if (w < 1 || h < 1) return;
+    {   /* square cell s=m leaves a |w-h| remainder strip; if that strip is
+           a sliver (< min_side), emit the whole rect as one leaf instead */
+        int rem = w >= h ? w - h : h - w;
+        if (rem > 0 && rem < min_side && m >= min_side) {
+            lv[*n] = (ShapeLeaf){x, y, w, h}; (*n)++;
+            return;
+        }
+    }
     if (m < min_side || depth > 40) {
         lv[*n] = (ShapeLeaf){x, y, w, h}; (*n)++;
         return;
@@ -1300,6 +1316,56 @@ static void gaad_repair_header(uint16_t *tile, int res, int pnch, float maxv, in
     }
 }
 
+static int gaad_append(float **all, size_t *alln, size_t *allcap, const float *seg, size_t n) {
+    if (n == 0) return 0;
+    if (*alln + n > *allcap) {
+        *allcap = (*alln + n) * 2 + 1024;
+        float *na = (float *)realloc(*all, sizeof(float) * *allcap);
+        if (!na) return -1;
+        *all = na;
+    }
+    if (seg) memcpy(*all + *alln, seg, sizeof(float) * n);
+    else memset(*all + *alln, 0, sizeof(float) * n);
+    *alln += n;
+    return 0;
+}
+/* exact-file fallback: decode <poster_dir>/<hi_file> (octave companion)
+   when the composite rect is degenerate or corrupt. Returns 0 on success
+   with seg/frames filled (caller frees seg). */
+static int gaad_try_exact(const char *poster_png, const char *cur, size_t olen, int gl_iters,
+                          float **seg_out, size_t *frames_out) {
+    const char *hk = strstr(cur, "\"hi_file\": \"");
+    if (!hk || (size_t)(hk - cur) > olen) return -1;
+    hk += strlen("\"hi_file\": \"");
+    const char *hq = strchr(hk, '"');
+    if (!hq || (size_t)(hq - cur) > olen) return -1;
+    char name[512];
+    size_t nl = (size_t)(hq - hk);
+    if (nl == 0 || nl >= sizeof name) return -1;
+    memcpy(name, hk, nl); name[nl] = 0;
+    char path[1024];
+    const char *slash = strrchr(poster_png, '/');
+    if (slash) {
+        size_t dl = (size_t)(slash - poster_png) + 1;
+        if (dl + nl + 1 > sizeof path) return -1;
+        memcpy(path, poster_png, dl);
+        memcpy(path + dl, name, nl + 1);
+    } else {
+        snprintf(path, sizeof path, "%s", name);
+    }
+    uint16_t *px = NULL; int w = 0, h = 0, nch = 0, depth = 8;
+    if (zephyr_png_read_gen(path, &px, &w, &h, &nch, &depth)) return -1;
+    ZephyrParams p; memset(&p, 0, sizeof p);
+    p.res = w; p.depth = depth; p.channels = nch; p.gl_iters = gl_iters;
+    float maxv = depth == 16 ? 65535.0f : 255.0f;
+    size_t frames = zephyr_tile_samples(px, w, nch, maxv);
+    if (!frames) { free(px); return -1; }
+    float *seg = (float *)malloc(sizeof(float) * frames);
+    if (!seg || zephyr_decode_gen(&p, px, seg)) { free(seg); free(px); return -1; }
+    free(px);
+    *seg_out = seg; *frames_out = frames;
+    return 0;
+}
 static int do_gaad_decode(const char *poster_png, const char *out_wav, int gl_iters)
 {
     char sidepath[1024];
@@ -1358,7 +1424,19 @@ static int do_gaad_decode(const char *poster_png, const char *out_wav, int gl_it
         if (rw < 1) rw = 1; if (rh < 1) rh = 1;
         if (rx + rw > pw) rw = pw - rx;
         if (ry + rh > ph) rh = ph - ry;
-        if (rw <= 0 || rh <= 0) { cur = end + 1; continue; }
+        if (rw < 8 || rh < 8) {
+            /* degenerate sliver leaf (cascade remainders): exact hi-file
+               fallback if present, else silence-fill keeps timeline aligned */
+            float *xseg = NULL; size_t xfr = 0;
+            if (!gaad_try_exact(poster_png, cur, olen, gl_iters, &xseg, &xfr)) {
+                gaad_append(&all, &alln, &allcap, xseg, xfr);
+                free(xseg); ntiles++;
+            } else {
+                if (dur_s > 0) gaad_append(&all, &alln, &allcap, NULL, (size_t)sr * (size_t)dur_s);
+                nfail++;
+            }
+            cur = end + 1; continue;
+        }
         uint16_t *tile = (uint16_t *)malloc(sizeof(uint16_t) * (size_t)res * res * (size_t)pnch);
         if (!tile) break;
         /* bilinear upsample: nearest resampling corrupts the block-averaged
@@ -1408,16 +1486,16 @@ static int do_gaad_decode(const char *poster_png, const char *out_wav, int gl_it
         if (!frames) frames = (size_t)sr * 4;
         float *seg = (float *)malloc(sizeof(float) * frames);
         if (!seg || zephyr_decode_gen(&p, tile, seg)) {
-            nfail++;
-        } else {
-            if (alln + frames > allcap) {
-                allcap = (alln + frames) * 2 + 1024;
-                float *na = (float *)realloc(all, sizeof(float) * allcap);
-                if (!na) { free(seg); free(tile); break; }
-                all = na;
+            float *xseg = NULL; size_t xfr = 0;
+            if (!gaad_try_exact(poster_png, cur, olen, gl_iters, &xseg, &xfr)) {
+                if (gaad_append(&all, &alln, &allcap, xseg, xfr)) { free(xseg); free(seg); free(tile); break; }
+                free(xseg); ntiles++;
+            } else {
+                if (dur_s > 0 && gaad_append(&all, &alln, &allcap, NULL, (size_t)sr * (size_t)dur_s)) { free(seg); free(tile); break; }
+                nfail++;
             }
-            memcpy(all + alln, seg, sizeof(float) * frames);
-            alln += frames;
+        } else {
+            if (gaad_append(&all, &alln, &allcap, seg, frames)) { free(seg); free(tile); break; }
             ntiles++;
         }
         free(seg); free(tile);
