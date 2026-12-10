@@ -645,7 +645,92 @@ static void hilbert_d2xy(int n, int d, int *x, int *y)
     }
 }
 
-static int do_gaad_shapes_encode(const char *in_wav, const char *out_png, ZephyrParams *p, int poster, int poster_h, int golden_time, int layout_hilbert, int mixed_res, int octave)
+
+/* refstrip: few-shot reference margin (RESEARCH_100 B7). Six known tokens
+   rendered through the SAME encode pipeline (same gate/depth/colormap) as
+   a companion strip: VLMs/humans learn what silence/tone/harmonics/noise/
+   clicks look like in this codec's rendering (few-shot spectrogram
+   classification gains are measured in the literature). Display tier. */
+static const char *REF_TOKENS[6] = {
+    "silence", "sine110Hz", "sine440Hz", "harmonic220Hz", "white_noise", "click_train"
+};
+
+static int do_refstrip(const char *out_png, ZephyrParams *p)
+{
+    int sr = p->sample_rate > 0 ? p->sample_rate : 48000;
+    size_t N = (size_t)2 * (size_t)sr;
+    int nch_out = (p->gate_mode & 32) || p->channels >= 4 ? 4 : 3;
+    const int CELL = 256, GAP = 8, H = 256 + 16;
+    int W = 6 * CELL + 7 * GAP;
+    uint16_t *canvas = (uint16_t *)calloc((size_t)W * H * (size_t)nch_out, sizeof(uint16_t));
+    uint16_t *tile = (uint16_t *)malloc(sizeof(uint16_t) * 512 * 512 * (size_t)nch_out);
+    float *sig = (float *)malloc(sizeof(float) * N);
+    if (!canvas || !tile || !sig) { free(canvas); free(tile); free(sig); return 1; }
+    uint32_t rng = 22222u;
+    for (int tok = 0; tok < 6; ++tok) {
+        for (size_t i = 0; i < N; ++i) {
+            double tt = (double)i / (double)sr;
+            float v = 0.0f;
+            const double PI = 3.14159265358979;
+            if (tok == 1) v = 0.5f * (float)sin(2 * PI * 110.0 * tt);
+            else if (tok == 2) v = 0.5f * (float)sin(2 * PI * 440.0 * tt);
+            else if (tok == 3) v = 0.5f * (float)sin(2 * PI * 220.0 * tt)
+                                 + 0.25f * (float)sin(2 * PI * 440.0 * tt)
+                                 + 0.17f * (float)sin(2 * PI * 660.0 * tt)
+                                 + 0.12f * (float)sin(2 * PI * 880.0 * tt);
+            else if (tok == 4) {
+                rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+                v = 0.25f * ((float)(rng >> 8) / 8388608.0f - 1.0f);
+            } else if (tok == 5) {
+                size_t pos = i % (sr / 4);
+                if (pos < 256) {
+                    float w = 0.5f - 0.5f * (float)cos(2 * PI * (double)pos / 255.0);
+                    v = 0.8f * w * (float)sin(2 * PI * 880.0 * (double)pos / (double)sr);
+                }
+            }
+            sig[i] = v;
+        }
+        ZephyrParams tp = *p;
+        tp.res = 512; tp.duration_secs = 2; tp.channels = nch_out >= 4 ? 4 : 3;
+        if (zephyr_encode_gen(&tp, sig, N, tile)) { free(canvas); free(tile); free(sig); return 1; }
+        int cx = GAP + tok * (CELL + GAP), cy = GAP;
+        for (int yy = 0; yy < CELL; ++yy) {
+            int sy0 = yy * 512 / CELL, sy1 = (yy + 1) * 512 / CELL;
+            if (sy1 <= sy0) sy1 = sy0 + 1;
+            for (int xx = 0; xx < CELL; ++xx) {
+                int sx0 = xx * 512 / CELL, sx1 = (xx + 1) * 512 / CELL;
+                if (sx1 <= sx0) sx1 = sx0 + 1;
+                uint16_t *dpx = canvas + ((size_t)(cy + yy) * W + (cx + xx)) * (size_t)nch_out;
+                int cnt = (sy1 - sy0) * (sx1 - sx0);
+                for (int cc = 0; cc < nch_out; ++cc) {
+                    uint32_t acc = 0;
+                    for (int sy = sy0; sy < sy1; ++sy)
+                        for (int sx = sx0; sx < sx1; ++sx)
+                            acc += tile[((size_t)sy * 512 + sx) * (size_t)nch_out + cc];
+                    dpx[cc] = (uint16_t)((acc + (uint32_t)(cnt / 2)) / (uint32_t)cnt);
+                }
+            }
+        }
+    }
+    free(sig); free(tile);
+    int rc = zephyr_png_write_gen(out_png, canvas, W, H, nch_out, p->depth == 16 ? 16 : 8);
+    free(canvas);
+    if (rc) return 1;
+    char jpath[1024];
+    snprintf(jpath, sizeof jpath, "%s.refstrip.json", out_png);
+    FILE *jf = fopen(jpath, "w");
+    if (jf) {
+        fprintf(jf, "{\n  \"tokens\": [");
+        for (int tok = 0; tok < 6; ++tok) fprintf(jf, "%s\"%s\"", tok ? ", " : "", REF_TOKENS[tok]);
+        fprintf(jf, "],\n  \"gate\": %d, \"depth\": %d, \"token_dur_s\": 2, \"sr\": %d,\n  \"legend\": \"cells left-to-right in tokens order; same pipeline (gate/depth) as companion poster\"\n}\n",
+                p->gate_mode, p->depth, sr);
+        fclose(jf);
+    }
+    printf("refstrip -> %s (+ %s)\n", out_png, jpath);
+    return 0;
+}
+
+static int do_gaad_shapes_encode(const char *in_wav, const char *out_png, ZephyrParams *p, int poster, int poster_h, int golden_time, int layout_hilbert, int mixed_res, int octave, int ref_margin)
 {
     float *ch; int nch, sr; size_t frames;
     if (zephyr_wav_read(in_wav, &ch, &nch, &sr, &frames)) { fprintf(stderr, "cannot read %s\n", in_wav); return 1; }
@@ -877,6 +962,13 @@ static int do_gaad_shapes_encode(const char *in_wav, const char *out_png, Zephyr
     free(canvas);
     if (rc) { fprintf(stderr, "cannot write %s\n", out_png); return 1; }
     printf("gaad-shapes encoded %d tiles -> %s (+ per-tile files + %s)\n", nwrote, out_png, jpath);
+    if (ref_margin) {
+        char rpath[1024];
+        snprintf(rpath, sizeof rpath, "%s", out_png);
+        char *rd = strrchr(rpath, '.'); if (rd) *rd = 0;
+        strncat(rpath, "_refstrip.png", sizeof rpath - strlen(rpath) - 1);
+        do_refstrip(rpath, p);
+    }
     return 0;
 }
 
@@ -1324,7 +1416,7 @@ int main(int argc, char **argv)
         return 2;
     }
     ZephyrParams p; zephyr_default_params(&p);
-    int poster_px = 2048, poster_h = 2048, golden_time = 0, layout_hilbert = 0, mixed_res = 0, octave = 0;
+    int poster_px = 2048, poster_h = 2048, golden_time = 0, layout_hilbert = 0, mixed_res = 0, octave = 0, ref_margin = 0;
     const char *cmd = argv[1];
     if (!strcmp(cmd, "test")) return do_test();
     const char *in = NULL, *out = NULL;
@@ -1344,6 +1436,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--hilbert")) layout_hilbert = 1;
         else if (!strcmp(argv[i], "--mixed-res")) mixed_res = 1;
         else if (!strcmp(argv[i], "--octave")) octave = 1;
+        else if (!strcmp(argv[i], "--ref-margin")) ref_margin = 1;
         else if (!strcmp(argv[i], "--depth16")) p.depth = 16;
         else if (!strcmp(argv[i], "--rgba")) p.channels = 4;
         else if (!strcmp(argv[i], "--alpha-resid")) { p.alpha_mode = 1; p.channels = 4; }
@@ -1359,7 +1452,8 @@ int main(int argc, char **argv)
     if (!strcmp(cmd, "atmos-decode")) return do_atmos_decode(in, out, &p);
     if (!strcmp(cmd, "poster-encode")) return do_poster_encode(in, out, &p, poster_px);
     if (!strcmp(cmd, "poster-decode")) return do_poster_decode(in, out, &p);
-    if (!strcmp(cmd, "gaad-shapes")) return do_gaad_shapes_encode(in, out, &p, poster_px, poster_h, golden_time, layout_hilbert, mixed_res, octave);
+    if (!strcmp(cmd, "gaad-shapes")) return do_gaad_shapes_encode(in, out, &p, poster_px, poster_h, golden_time, layout_hilbert, mixed_res, octave, ref_margin);
+    if (!strcmp(cmd, "refstrip")) return do_refstrip(out, &p);
     if (!strcmp(cmd, "gaad-decode")) return do_gaad_decode(in, out, p.gl_iters);
     if (!strcmp(cmd, "quat-encode")) return do_quat_encode(in, out, &p);
     if (!strcmp(cmd, "quat-decode")) return do_quat_decode(in, out, &p);
