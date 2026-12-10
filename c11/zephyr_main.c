@@ -730,7 +730,7 @@ static int do_refstrip(const char *out_png, ZephyrParams *p)
     return 0;
 }
 
-static int do_gaad_shapes_encode(const char *in_wav, const char *out_png, ZephyrParams *p, int poster, int poster_h, int golden_time, int layout_hilbert, int mixed_res, int octave, int ref_margin)
+static int do_gaad_shapes_encode(const char *in_wav, const char *out_png, ZephyrParams *p, int poster, int poster_h, int golden_time, int layout_hilbert, int mixed_res, int octave, int ref_margin, int print_margin)
 {
     float *ch; int nch, sr; size_t frames;
     if (zephyr_wav_read(in_wav, &ch, &nch, &sr, &frames)) { fprintf(stderr, "cannot read %s\n", in_wav); return 1; }
@@ -770,6 +770,14 @@ static int do_gaad_shapes_encode(const char *in_wav, const char *out_png, Zephyr
     int base = total_s / nlv; if (base < 1) base = 1;
     int rem = total_s - base * nlv;
     int nch_out = p->channels >= 4 ? 4 : 3;
+    if (print_margin > 0) {
+        /* print/photo tier: white quiet-zone border with QR-style corner
+           finders + alignment ticks; leaves shift by margin so blits and
+           sidecar rects (padded-canvas coords) follow automatically */
+        for (int i = 0; i < nlv; ++i) { lv[i].x += print_margin; lv[i].y += print_margin; }
+        poster += 2 * print_margin;
+        poster_h += 2 * print_margin;
+    }
     uint16_t *canvas = (uint16_t *)calloc((size_t)poster * (size_t)poster_h * (size_t)nch_out, sizeof(uint16_t));
     int Tbuf = (octave && T < 1024) ? 1024 : T;
     uint16_t *tile = (uint16_t *)malloc(sizeof(uint16_t) * (size_t)Tbuf * Tbuf * (size_t)nch_out);
@@ -777,7 +785,7 @@ static int do_gaad_shapes_encode(const char *in_wav, const char *out_png, Zephyr
     /* json sidecar path: <out>.shapes.json */
     char jpath[1024]; snprintf(jpath, sizeof jpath, "%s.shapes.json", out_png);
     FILE *jf = fopen(jpath, "w");
-    if (jf) fprintf(jf, "{\n  \"codec\": \"Zephyr-HD GAAD shapes (C11)\",\n  \"canvas\": [%d, %d],\n  \"tile_res\": %d,\n  \"sample_rate\": %d,\n  \"channels\": %d, \"gate\": %d, \"depth\": %d,\n  \"tiles\": [\n", poster, poster_h, T, sr, nch, p->gate_mode, p->depth);
+    if (jf) fprintf(jf, "{\n  \"codec\": \"Zephyr-HD GAAD shapes (C11)\",\n  \"canvas\": [%d, %d],\n  \"tile_res\": %d,\n  \"sample_rate\": %d,\n  \"channels\": %d, \"gate\": %d, \"depth\": %d, \"print_margin\": %d,\n  \"tiles\": [\n", poster, poster_h, T, sr, nch, p->gate_mode, p->depth, print_margin);
     size_t cursor = 0;
     int nwrote = 0;
     /* golden-time: durations decay by phi as the spiral winds inward
@@ -963,6 +971,58 @@ static int do_gaad_shapes_encode(const char *in_wav, const char *out_png, Zephyr
             }
         }
     }
+    if (print_margin > 0) {
+        int M = print_margin;
+        uint16_t wv = (p->depth == 16 ? 65535 : 255);
+        for (int yy = 0; yy < poster_h; ++yy)
+            for (int xx = 0; xx < poster; ++xx)
+                if (xx < M || yy < M || xx >= poster - M || yy >= poster_h - M) {
+                    uint16_t *px = canvas + ((size_t)yy * poster + xx) * (size_t)nch_out;
+                    for (int cc = 0; cc < nch_out; ++cc) px[cc] = wv;
+                }
+        int u = M / 10; if (u < 2) u = 2;
+        int q = (M - 7 * u) / 2; if (q < 0) q = 0;
+        int fx[4] = {q, poster - q - 7 * u, q, poster - q - 7 * u};
+        int fy[4] = {q, q, poster_h - q - 7 * u, poster_h - q - 7 * u};
+        for (int f = 0; f < 4; ++f)
+            for (int my = 0; my < 7; ++my)
+                for (int mx = 0; mx < 7; ++mx) {
+                    int blk = (mx == 0 || mx == 6 || my == 0 || my == 6) ||
+                              (mx >= 2 && mx <= 4 && my >= 2 && my <= 4);
+                    uint16_t v = blk ? 0 : wv;
+                    for (int yy = fy[f] + my * u; yy < fy[f] + (my + 1) * u; ++yy)
+                        for (int xx = fx[f] + mx * u; xx < fx[f] + (mx + 1) * u; ++xx) {
+                            uint16_t *px = canvas + ((size_t)yy * poster + xx) * (size_t)nch_out;
+                            for (int cc = 0; cc < nch_out; ++cc) px[cc] = v;
+                        }
+                }
+        /* alignment ticks at quarter points on top/bottom margin midlines
+           + step bars (top-left margin): squash/scale references */
+        for (int k = 1; k <= 3; ++k) {
+            int tx = poster * k / 4 - u / 2, ty0 = M / 2 - u / 2, ty1 = poster_h - M / 2 - u / 2;
+            for (int yy = ty0; yy < ty0 + u; ++yy)
+                for (int xx = tx; xx < tx + u; ++xx) {
+                    uint16_t *px = canvas + ((size_t)yy * poster + xx) * (size_t)nch_out;
+                    for (int cc = 0; cc < nch_out; ++cc) px[cc] = 0;
+                }
+            for (int yy = ty1; yy < ty1 + u; ++yy)
+                for (int xx = tx; xx < tx + u; ++xx) {
+                    uint16_t *px = canvas + ((size_t)yy * poster + xx) * (size_t)nch_out;
+                    for (int cc = 0; cc < nch_out; ++cc) px[cc] = 0;
+                }
+        }
+        for (int s = 0; s < 8; ++s) {
+            int sx = q + 7 * u + u + s * u, sy = M / 2 - u;
+            if (sx + u > poster - M) break;
+            uint16_t v = (s % 2 == 0) ? 0 : wv;
+            for (int yy = sy; yy < sy + 2 * u; ++yy)
+                for (int xx = sx; xx < sx + u; ++xx) {
+                    uint16_t *px = canvas + ((size_t)yy * poster + xx) * (size_t)nch_out;
+                    for (int cc = 0; cc < nch_out; ++cc) px[cc] = v;
+                }
+        }
+        printf("gaad-shapes print margin %d: QR finders (u=%d q=%d) + ticks + step bars\n", M, u, q);
+    }
     int rc = zephyr_png_write_gen(out_png, canvas, poster, poster_h, nch_out, p->depth == 16 ? 16 : 8);
     free(canvas);
     if (rc) { fprintf(stderr, "cannot write %s\n", out_png); return 1; }
@@ -977,6 +1037,200 @@ static int do_gaad_shapes_encode(const char *in_wav, const char *out_png, Zephyr
     return 0;
 }
 
+
+
+/* ---- photo rectification: QR-style finder detection + homography ---- */
+typedef struct { float x, y, exp; } ZyCand;
+static int zy_solve8(double A[8][9], double x[8]) {
+    for (int c = 0; c < 8; ++c) {
+        int piv = c; double best = fabs(A[c][c]);
+        for (int r = c + 1; r < 8; ++r) if (fabs(A[r][c]) > best) { best = fabs(A[r][c]); piv = r; }
+        if (best < 1e-12) return -1;
+        if (piv != c) for (int k = 0; k < 9; ++k) { double tmp = A[c][k]; A[c][k] = A[piv][k]; A[piv][k] = tmp; }
+        for (int r = 0; r < 8; ++r) {
+            if (r == c) continue;
+            double f = A[r][c] / A[c][c];
+            for (int k = c; k < 9; ++k) A[r][k] -= f * A[c][k];
+        }
+    }
+    for (int i = 0; i < 8; ++i) x[i] = A[i][8] / A[i][i];
+    return 0;
+}
+/* rectify <photo.png> <out.png> <sidecar.json>: detect the 4 margin QR
+   finders (1:1:3:1:1 row profile, QR-code method), homography-warp the
+   photo back to the flat poster canvas so gaad-decode can read it.
+   This is the camera-of-phone recovery path for printed posters. */
+static int do_rectify(const char *photo_path, const char *out_png, const char *sidecar_path) {
+    uint16_t *px = NULL; int pw = 0, ph = 0, pnch = 0, pdepth = 8;
+    if (zephyr_png_read_gen(photo_path, &px, &pw, &ph, &pnch, &pdepth)) {
+        fprintf(stderr, "rectify: cannot read %s\n", photo_path); return 1;
+    }
+    float maxv = pdepth == 16 ? 65535.0f : 255.0f;
+    FILE *sf = fopen(sidecar_path, "rb");
+    if (!sf) { fprintf(stderr, "rectify: cannot open sidecar %s\n", sidecar_path); free(px); return 1; }
+    fseek(sf, 0, SEEK_END); long ssz = ftell(sf); fseek(sf, 0, SEEK_SET);
+    char *txt = malloc((size_t)ssz + 1);
+    if (!txt || fread(txt, 1, (size_t)ssz, sf) != (size_t)ssz) { fclose(sf); free(txt); free(px); return 1; }
+    txt[ssz] = 0; fclose(sf);
+    int CW = 0, CH = 0, M = 0;
+    const char *ck = strstr(txt, "\"canvas\": [");
+    const char *mk = strstr(txt, "\"print_margin\": ");
+    if (ck) sscanf(ck + strlen("\"canvas\": ["), "%d, %d]", &CW, &CH);
+    if (mk) sscanf(mk + strlen("\"print_margin\": "), "%d", &M);
+    free(txt);
+    if (CW <= 0 || CH <= 0 || M <= 0) {
+        fprintf(stderr, "rectify: sidecar lacks canvas/print_margin (encode with --print-margin)\n");
+        free(px); return 1;
+    }
+    int u = M / 10; if (u < 2) u = 2;
+    int qq = (M - 7 * u) / 2; if (qq < 0) qq = 0;
+    double pc[4][2] = { {qq + 3.5 * u, qq + 3.5 * u}, {CW - qq - 3.5 * u, qq + 3.5 * u},
+                        {qq + 3.5 * u, CH - qq - 3.5 * u}, {CW - qq - 3.5 * u, CH - qq - 3.5 * u} };
+    float *lum = malloc(sizeof(float) * (size_t)pw * ph);
+    unsigned hist[256]; memset(hist, 0, sizeof hist);
+    for (size_t i = 0; i < (size_t)pw * ph; ++i) {
+        float s = 0;
+        for (int cc = 0; cc < pnch; ++cc) s += px[i * pnch + cc];
+        float v = s / (pnch * maxv);
+        lum[i] = v;
+        int b = (int)(v * 255.0f); if (b > 255) b = 255;
+        hist[b]++;
+    }
+    unsigned total = (unsigned)pw * ph, acc = 0, t5 = total / 20, t60 = total * 3 / 5;
+    int p5 = 0, p60 = 255; int seen5 = 0;
+    for (int b = 0; b < 256; ++b) {
+        acc += hist[b];
+        if (!seen5 && acc >= t5) { p5 = b; seen5 = 1; }
+        if (acc >= t60) { p60 = b; break; }
+    }
+    float thr = ((p5 + p60) * 0.5f) / 255.0f;
+    ZyCand *cands = NULL; size_t nc = 0, ccap = 0;
+    int *runs = malloc(sizeof(int) * (pw + 2));
+    for (int y = 0; y < ph; y += 2) {
+        const float *row = lum + (size_t)y * pw;
+        int ns = 0;
+        runs[ns++] = 0;
+        for (int x = 1; x < pw; ++x)
+            if ((row[x] < thr) != (row[x-1] < thr)) runs[ns++] = x;
+        runs[ns++] = pw;
+        int first_dark = (row[0] < thr) ? 1 : 0;
+        for (int i = 0; i + 4 < ns; ++i) {
+            int is_dark = (i % 2 == 0) ? first_dark : !first_dark;
+            if (!is_dark) continue;
+            int l1 = runs[i+1]-runs[i], l2 = runs[i+2]-runs[i+1], l3 = runs[i+3]-runs[i+2],
+                l4 = runs[i+4]-runs[i+3], l5 = runs[i+5]-runs[i+4];
+            if (l1 <= 0 || l2 <= 0 || l3 <= 0 || l4 <= 0 || l5 <= 0) continue;
+            double tot = l1 + l2 + l3 + l4 + l5, exp = tot / 7.0;
+            if (exp < 4.0) continue;
+            if (fabs(l1-exp) < exp*0.6 && fabs(l2-exp) < exp*0.6 && fabs(l3-3*exp) < exp*1.2 &&
+                fabs(l4-exp) < exp*0.6 && fabs(l5-exp) < exp*0.6) {
+                if (nc == ccap) { ccap = ccap ? ccap * 2 : 1024; cands = realloc(cands, ccap * sizeof *cands); }
+                cands[nc].x = (float)(runs[i] + l1 + l2 + l3 * 0.5);
+                cands[nc].y = (float)y;
+                cands[nc].exp = (float)exp;
+                nc++;
+            }
+        }
+    }
+    free(runs);
+    fprintf(stderr, "rectify: %zu finder-profile candidates (thr %.3f)\n", nc, thr);
+    if (nc < 4) { fprintf(stderr, "rectify: too few candidates\n"); free(lum); free(cands); free(px); return 1; }
+    typedef struct { float x, y, exp; int n; float *mx, *my; } Cl;
+    Cl *cls = NULL; size_t ncl = 0, clcap = 0;
+    for (size_t i = 0; i < nc; ++i) {
+        int gx = (int)(cands[i].x / 40.0f), gy = (int)(cands[i].y / 40.0f);
+        int found = -1;
+        for (size_t j = 0; j < ncl; ++j)
+            if (labs((long)(cls[j].x / 40.0f) - gx) <= 1 && labs((long)(cls[j].y / 40.0f) - gy) <= 1 &&
+                fabsf(cls[j].x - cands[i].x) < 60 && fabsf(cls[j].y - cands[i].y) < 60) { found = (int)j; break; }
+        if (found < 0) {
+            if (ncl == clcap) { clcap = clcap ? clcap * 2 : 64; cls = realloc(cls, clcap * sizeof *cls); }
+            found = (int)ncl++;
+            cls[found] = (Cl){cands[i].x, cands[i].y, cands[i].exp, 0, NULL, NULL};
+        }
+        Cl *c = &cls[found];
+        c->mx = realloc(c->mx, sizeof(float) * (c->n + 1));
+        c->my = realloc(c->my, sizeof(float) * (c->n + 1));
+        c->mx[c->n] = cands[i].x; c->my[c->n] = cands[i].y;
+        c->n++;
+    }
+    free(cands);
+    /* median centers: running means drift toward dense candidate rows */
+    for (size_t j = 0; j < ncl; ++j) {
+        Cl *c = &cls[j];
+        if (!c->n) continue;
+        float *tmp = malloc(sizeof(float) * c->n);
+        memcpy(tmp, c->mx, sizeof(float) * c->n);
+        /* insertion sort (clusters are small) */
+        for (int a = 1; a < c->n; ++a) { float k = tmp[a]; int b = a; while (b > 0 && tmp[b-1] > k) { tmp[b] = tmp[b-1]; --b; } tmp[b] = k; }
+        c->x = tmp[c->n / 2];
+        memcpy(tmp, c->my, sizeof(float) * c->n);
+        for (int a = 1; a < c->n; ++a) { float k = tmp[a]; int b = a; while (b > 0 && tmp[b-1] > k) { tmp[b] = tmp[b-1]; --b; } tmp[b] = k; }
+        c->y = tmp[c->n / 2];
+        free(tmp); free(c->mx); free(c->my); c->mx = c->my = NULL;
+    }
+    for (size_t i = 1; i < ncl; ++i) {
+        Cl key = cls[i]; size_t j = i;
+        while (j > 0 && (double)cls[j-1].n * cls[j-1].exp < (double)key.n * key.exp) { cls[j] = cls[j-1]; --j; }
+        cls[j] = key;
+    }
+    int ntop = ncl < 24 ? (int)ncl : 24;
+    double mx = 0, my = 0;
+    for (int i = 0; i < ntop; ++i) { mx += cls[i].x; my += cls[i].y; }
+    mx /= ntop; my /= ntop;
+    double bestd[4] = {-1,-1,-1,-1}; double fp[4][2] = {{0,0},{0,0},{0,0},{0,0}}; int have = 0;
+    for (int i = 0; i < ntop; ++i) {
+        if (cls[i].n < 3) continue;
+        int qi = (cls[i].x < mx ? 0 : 1) + (cls[i].y < my ? 0 : 2);
+        double d = (cls[i].x - mx) * (cls[i].x - mx) + (cls[i].y - my) * (cls[i].y - my);
+        if (d > bestd[qi]) { bestd[qi] = d; fp[qi][0] = cls[i].x; fp[qi][1] = cls[i].y; }
+    }
+    for (int q2 = 0; q2 < 4; ++q2) if (bestd[q2] > 0) have++;
+    if (have < 4) {
+        fprintf(stderr, "rectify: could not isolate 4 corner finders (%d quadrants, %zu clusters)\n", have, ncl);
+        free(cls); free(lum); free(px); return 1;
+    }
+    fprintf(stderr, "rectify: finders TL(%.0f,%.0f) TR(%.0f,%.0f) BL(%.0f,%.0f) BR(%.0f,%.0f)\n",
+            fp[0][0], fp[0][1], fp[1][0], fp[1][1], fp[2][0], fp[2][1], fp[3][0], fp[3][1]);
+    free(cls);
+    double A[8][9]; double hv[8];
+    for (int i = 0; i < 4; ++i) {
+        double x = pc[i][0], y = pc[i][1], X = fp[i][0], Y = fp[i][1];
+        double *r0 = A[2*i], *r1 = A[2*i+1];
+        r0[0]=x; r0[1]=y; r0[2]=1; r0[3]=0; r0[4]=0; r0[5]=0; r0[6]=-X*x; r0[7]=-X*y; r0[8]=X;
+        r1[0]=0; r1[1]=0; r1[2]=0; r1[3]=x; r1[4]=y; r1[5]=1; r1[6]=-Y*x; r1[7]=-Y*y; r1[8]=Y;
+    }
+    if (zy_solve8(A, hv)) { fprintf(stderr, "rectify: singular homography\n"); free(lum); free(px); return 1; }
+    uint16_t *out = calloc((size_t)CW * CH * pnch, sizeof(uint16_t));
+    if (!out) { free(lum); free(px); return 1; }
+    for (int Y = 0; Y < CH; ++Y) {
+        for (int X = 0; X < CW; ++X) {
+            double den = hv[6] * X + hv[7] * Y + 1.0;
+            if (fabs(den) < 1e-9) continue;
+            double sx = (hv[0] * X + hv[1] * Y + hv[2]) / den;
+            double sy = (hv[3] * X + hv[4] * Y + hv[5]) / den;
+            if (sx < 0 || sy < 0 || sx > pw - 1 || sy > ph - 1) continue;
+            int x0 = (int)sx, y0 = (int)sy;
+            int x1 = x0 + 1 < pw ? x0 + 1 : x0, y1 = y0 + 1 < ph ? y0 + 1 : y0;
+            double fx = sx - x0, fy = sy - y0;
+            const uint16_t *p00 = px + ((size_t)y0 * pw + x0) * pnch;
+            const uint16_t *p10 = px + ((size_t)y0 * pw + x1) * pnch;
+            const uint16_t *p01 = px + ((size_t)y1 * pw + x0) * pnch;
+            const uint16_t *p11 = px + ((size_t)y1 * pw + x1) * pnch;
+            uint16_t *dst = out + ((size_t)Y * CW + X) * pnch;
+            for (int cc = 0; cc < pnch; ++cc) {
+                double v = p00[cc]*(1-fx)*(1-fy) + p10[cc]*fx*(1-fy) + p01[cc]*(1-fx)*fy + p11[cc]*fx*fy;
+                dst[cc] = (uint16_t)(v + 0.5);
+            }
+        }
+    }
+    free(lum); free(px);
+    int rc = zephyr_png_write_gen(out_png, out, CW, CH, pnch, pdepth);
+    free(out);
+    if (rc) { fprintf(stderr, "rectify: write failed\n"); return 1; }
+    printf("rectify: %s -> %s (%dx%d photo %dx%d)\n", photo_path, out_png, CW, CH, pw, ph);
+    return 0;
+}
 
 /* gaad-decode: composite-only recovery. Extracts each leaf rect from the
    poster PNG (sidecar gives rects/res), nearest-resizes back to tile res,
@@ -1443,7 +1697,7 @@ int main(int argc, char **argv)
         return 2;
     }
     ZephyrParams p; zephyr_default_params(&p);
-    int poster_px = 2048, poster_h = 2048, golden_time = 0, layout_hilbert = 0, mixed_res = 0, octave = 0, ref_margin = 0;
+    int poster_px = 2048, poster_h = 2048, golden_time = 0, layout_hilbert = 0, mixed_res = 0, octave = 0, ref_margin = 0, print_margin = 0;
     const char *cmd = argv[1];
     if (!strcmp(cmd, "test")) return do_test();
     const char *in = NULL, *out = NULL;
@@ -1464,6 +1718,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--mixed-res")) mixed_res = 1;
         else if (!strcmp(argv[i], "--octave")) octave = 1;
         else if (!strcmp(argv[i], "--ref-margin")) ref_margin = 1;
+        else if (!strcmp(argv[i], "--print-margin") && i + 1 < argc) print_margin = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--depth16")) p.depth = 16;
         else if (!strcmp(argv[i], "--rgba")) p.channels = 4;
         else if (!strcmp(argv[i], "--alpha-resid")) { p.alpha_mode = 1; p.channels = 4; }
@@ -1479,8 +1734,18 @@ int main(int argc, char **argv)
     if (!strcmp(cmd, "atmos-decode")) return do_atmos_decode(in, out, &p);
     if (!strcmp(cmd, "poster-encode")) return do_poster_encode(in, out, &p, poster_px);
     if (!strcmp(cmd, "poster-decode")) return do_poster_decode(in, out, &p);
-    if (!strcmp(cmd, "gaad-shapes")) return do_gaad_shapes_encode(in, out, &p, poster_px, poster_h, golden_time, layout_hilbert, mixed_res, octave, ref_margin);
+    if (!strcmp(cmd, "gaad-shapes")) return do_gaad_shapes_encode(in, out, &p, poster_px, poster_h, golden_time, layout_hilbert, mixed_res, octave, ref_margin, print_margin);
     if (!strcmp(cmd, "refstrip")) return do_refstrip(out, &p);
+    if (!strcmp(cmd, "rectify")) {
+        const char *side = NULL;
+        for (int i = 3; i < argc; ++i) {
+            size_t ln = strlen(argv[i]);
+            if (ln > 5 && !strcmp(argv[i] + ln - 5, ".json")) { side = argv[i]; break; }
+            if (argv[i][0] != '-' && argv[i] != in && argv[i] != out && !side) side = argv[i];
+        }
+        if (!side) { fprintf(stderr, "usage: rectify <photo.png> <out.png> <sidecar.json>\n"); return 2; }
+        return do_rectify(in, out, side);
+    }
     if (!strcmp(cmd, "gaad-decode")) return do_gaad_decode(in, out, p.gl_iters);
     if (!strcmp(cmd, "quat-encode")) return do_quat_encode(in, out, &p);
     if (!strcmp(cmd, "quat-decode")) return do_quat_decode(in, out, &p);
