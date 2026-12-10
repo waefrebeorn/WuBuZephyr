@@ -121,3 +121,14 @@ rebuilt) — spec_conv is the metric. See `docs/CATALOG.md`.
   tiles. 7.1 bed + 32 objects @512² = 40 tiles ≈ 2048×3072 poster.
 - **Never** stretch segment duration past the hop ceiling to save
   tiles — add tiles. Time resolution is phase's lifeline.
+
+## Poster tiers measured (2026-12-10)
+
+| poster config | tiles | tile0 | mid tile | readable? |
+|---|---|---|---|---|
+| cascade 3168x1960 res512 gate14 (the_gaad poster v2) | 11x dur17 | 3.17 dB | - | glitch-art read |
+| cascade 3168x1960 res512 gate1068 (readable) | 11x dur17 | 3.12 dB | - | spectrogram tiles, cram tier |
+| hilbert 3168x1960 res1024 gate1068 | 64, golden head dur16 | 12.26 dB @dur16 | 17.66 @dur1, 21.20 @dur1 | spectrogram heatmaps, locality drift, no voids |
+
+Recommendation: hilbert+1024 for quality posters (per-tile exact files are the
+data; the composite is the map). Cascade for the fractal-cascade art read.
