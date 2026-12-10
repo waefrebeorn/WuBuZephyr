@@ -132,3 +132,43 @@ rebuilt) — spec_conv is the metric. See `docs/CATALOG.md`.
 
 Recommendation: hilbert+1024 for quality posters (per-tile exact files are the
 data; the composite is the map). Cascade for the fractal-cascade art read.
+
+
+## Resolution / transport scale matrix (measured, catalog rows 39-67)
+
+Composite-tier logspec (lower = closer; waveform corr is dead in all
+composite tiers by design — spectral envelope is the payload):
+
+| poster | scale | transport | logspec |
+|---|---|---|---|
+| grey flagship 3168x1960 | 1.0 | PNG | 0.207 |
+| grey flagship | 1.0 | JPEG q82 4:2:0 (1.21MB) | 0.213 |
+| grey flagship | 0.5 (1584x980) | JPEG q82 4:2:0 (362KB) | 0.260 |
+| grey cascade 3168x1960 | 1.0 | PNG / JPEG420 | 0.434 / 0.430 |
+| cascade sliver-fixed | 1.0 | PNG | 0.498 |
+| cascade sliver-fixed | 0.25 (792x490) | JPEG q82 4:2:0 | 0.419 (full coverage) |
+| thermal flagship | 1.0 | PNG / JPEG420 | 0.787 / 0.822 |
+
+Print/photo tier (simulated phone photo: perspective + blur + JPEG,
+rectified with QR finders): res256 0.784, res384 0.510, res512 0.965
+vs ORIG 0.781 / 0.518 / 0.370. Rule: print posters encode res384
+(cells outlast camera blur at parity cost), screen posters res512.
+
+Scale rules learned:
+- gaad-decode rect scaling: platform-resized posters decode at any
+  scale (sidecar canvas vs actual dims); degenerate rects silence-fill
+  (timeline-aligned) or fall back to exact hi companions.
+- Downscale smoothing is nearly free for grey composites (0.5x costs
+  0.05); thumbnail 0.25x still recovers the envelope.
+- JPEG q82 4:2:0 costs ~0.006 on grey (achromatic by construction);
+  thermal pays 0.03-0.16; phasor waveform dies at 4:2:0 always.
+
+## ECC tiers (QR-code analog: redundancy bought with payload)
+
+- L (~7%): exact thermal tiles, PNG/WebP-lossless only.
+- M (~15%): + hi1024 octave companions + PNG composite.
+- Q (~25%): grey-mag poster, JPEG 4:2:0 composite survives platform
+  recompression; GL phase rebuild.
+- H (~30%): + platform downscale (rect scaling) and print/photo
+  res384 (finder rectification). Each tier trades fidelity for
+  survival width, like QR L/M/Q/H damage tolerance.
