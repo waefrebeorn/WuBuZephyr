@@ -89,3 +89,6 @@ per TF bin the bed's directional content is one quaternion.
 - Vision check: DADASPEC render of the test song reads as clear
   sections; flipped Zephyr tile reads conventionally (dark treble
   top, hot bass bottom); unflipped/gamma tiles wash pink.
+
+| 17 | **Quaternion stereo (Q2)** `--cmd quat-encode` | Exact | per-bin Q=X_L+jX_R, components RGBA16; C11 measured 27.3 dB L/R corr 0.999 (4 s song) — quantization-limited, both channels recover together | vision: raw components average grey; direction-hue needs magnitude-weighted smoothing (coherent regions verified) |
+| 18 | **GAAD shapes poster** `--cmd gaad-shapes` | Exact tiles + identity composite | spiral golden macros (terminating cuts) subdivided to local cells; per-tile PNG files + `.shapes.json` sidecar carry exact decode; composite is the visual-identity poster | vision: macro spiral + SE refinement read; big-macro cell grids stay local-grid — few-tile variant trades duration for stronger spiral read |

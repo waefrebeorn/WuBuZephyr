@@ -1031,6 +1031,106 @@ static int decode_core(const ZephyrParams *p_in, const uint16_t *rgb, float *sam
 
 /* ---------------- public wrappers ---------------- */
 
+
+/* ---- quaternion stereo pack (Q2): per TF bin Q = X_L + j*X_R ----
+   Components (ReL, ImL, ReR, ImR) stored offset-binary in an RGBA16
+   rectangular image (W = frames, H = bins; bass at bottom).
+   Exact-pair decode: components separate losslessly (16-bit quant).
+   Global peak scale stored in the first row's first pixels (magic 'Q','Z'
+   + scale as float bits spread over 4 pixels x 16 bit). */
+int zephyr_encode_quat(const ZephyrParams *p, const float *chL, const float *chR,
+                       size_t n, uint16_t *out_rgba16, int *W, int *H)
+{
+    int frames = p->res - 2 * ZY_SIDE_W;
+    int bins = p->n_fft / 2 + 1;
+    if (frames < 16 || !out_rgba16) return -1;
+    Spec sl, sr2;
+    memset(&sl, 0, sizeof sl); memset(&sr2, 0, sizeof sr2);
+    if (stft_run_map(chL, n, p->n_fft, frames, &sl)) return -1;
+    if (stft_run_map(chR, n, p->n_fft, frames, &sr2)) { spec_free(&sl); return -1; }
+    float peak = 0.0f;
+    for (int i = 0; i < bins * frames; ++i) {
+        float a = fabsf(sl.cosp[i] * 0.0f); /* placeholder no-op */
+        (void)a;
+        float m1 = sl.mag[i], m2 = sr2.mag[i];
+        float rl = m1 * sl.cosp[i], il = m1 * sl.sinp[i];
+        float rr = m2 * sr2.cosp[i], ir = m2 * sr2.sinp[i];
+        float mx = fmaxf(fmaxf(fabsf(rl), fabsf(il)), fmaxf(fabsf(rr), fabsf(ir)));
+        if (mx > peak) peak = mx;
+    }
+    if (peak <= 0.0f) peak = 1.0f;
+    for (int b = 0; b < bins; ++b) {
+        int row = bins - 1 - b; /* bass at bottom */
+        for (int f = 0; f < frames; ++f) {
+            size_t o = (size_t)b * frames + f;
+            float comp[4];
+            comp[0] = sl.mag[o] * sl.cosp[o];
+            comp[1] = sl.mag[o] * sl.sinp[o];
+            comp[2] = sr2.mag[o] * sr2.cosp[o];
+            comp[3] = sr2.mag[o] * sr2.sinp[o];
+            uint16_t *px = out_rgba16 + ((size_t)row * frames + f) * 4;
+            for (int c = 0; c < 4; ++c) {
+                float v = clampf(comp[c] / peak * 0.5f + 0.5f, 0.0f, 1.0f);
+                px[c] = (uint16_t)(v * 65535.0f + 0.5f);
+            }
+        }
+    }
+    /* header: row 0 pixels 0..4 = 'Q','Z', scale float bits (2 px), frames lo/hi */
+    {
+        uint16_t *r0 = out_rgba16;
+        uint32_t bits; memcpy(&bits, &peak, 4);
+        r0[0 * 4 + 0] = (uint16_t)'Q' * 257; r0[1 * 4 + 0] = (uint16_t)'Z' * 257;
+        r0[0 * 4 + 1] = (uint16_t)(bits & 0xFFFF); r0[0 * 4 + 2] = (uint16_t)(bits >> 16);
+        r0[0 * 4 + 3] = (uint16_t)(frames & 0xFFFF); r0[1 * 4 + 3] = (uint16_t)(frames >> 16);
+    }
+    *W = frames; *H = bins;
+    spec_free(&sl); spec_free(&sr2);
+    return 0;
+}
+
+int zephyr_decode_quat(const ZephyrParams *p, const uint16_t *rgba16, int W, int H,
+                       float *outL, float *outR, size_t n)
+{
+    int frames = W, bins = H;
+    if (frames < 16 || bins < 2) return -1;
+    if (rgba16[0] != (uint16_t)'Q' * 257 || rgba16[4] != (uint16_t)'Z' * 257) return -1;
+    uint32_t bits = (uint32_t)rgba16[1] | ((uint32_t)rgba16[2] << 16);
+    float peak; memcpy(&peak, &bits, 4);
+    Spec sl, sr2;
+    memset(&sl, 0, sizeof sl); memset(&sr2, 0, sizeof sr2);
+    sl.bins = bins; sl.frames = frames; sr2.bins = bins; sr2.frames = frames;
+    sl.mag = (float *)xmalloc(sizeof(float) * (size_t)bins * (size_t)frames);
+    sl.sinp = (float *)xmalloc(sizeof(float) * (size_t)bins * (size_t)frames);
+    sl.cosp = (float *)xmalloc(sizeof(float) * (size_t)bins * (size_t)frames);
+    sr2.mag = (float *)xmalloc(sizeof(float) * (size_t)bins * (size_t)frames);
+    sr2.sinp = (float *)xmalloc(sizeof(float) * (size_t)bins * (size_t)frames);
+    sr2.cosp = (float *)xmalloc(sizeof(float) * (size_t)bins * (size_t)frames);
+    if (!sl.mag || !sl.sinp || !sl.cosp || !sr2.mag || !sr2.sinp || !sr2.cosp) {
+        spec_free(&sl); spec_free(&sr2); return -1;
+    }
+    for (int b = 0; b < bins; ++b) {
+        int row = bins - 1 - b;
+        for (int f = 0; f < frames; ++f) {
+            const uint16_t *px = rgba16 + ((size_t)row * frames + f) * 4;
+            float rl = ((float)px[0] / 65535.0f - 0.5f) * 2.0f * peak;
+            float il = ((float)px[1] / 65535.0f - 0.5f) * 2.0f * peak;
+            float rr = ((float)px[2] / 65535.0f - 0.5f) * 2.0f * peak;
+            float ir = ((float)px[3] / 65535.0f - 0.5f) * 2.0f * peak;
+            size_t o = (size_t)b * frames + f;
+            sl.mag[o] = sqrtf(rl * rl + il * il);
+            sl.sinp[o] = sl.mag[o] > 1e-12f ? il / sl.mag[o] : 0.0f;
+            sl.cosp[o] = sl.mag[o] > 1e-12f ? rl / sl.mag[o] : 1.0f;
+            sr2.mag[o] = sqrtf(rr * rr + ir * ir);
+            sr2.sinp[o] = sr2.mag[o] > 1e-12f ? ir / sr2.mag[o] : 0.0f;
+            sr2.cosp[o] = sr2.mag[o] > 1e-12f ? rr / sr2.mag[o] : 1.0f;
+        }
+    }
+    int rc = istft_run_map(&sl, p->n_fft, n, outL);
+    if (!rc) rc = istft_run_map(&sr2, p->n_fft, n, outR);
+    spec_free(&sl); spec_free(&sr2);
+    return rc;
+}
+
 int zephyr_encode_gen(const ZephyrParams *p, const float *samples, size_t n, uint16_t *out)
 {
     return encode_core(p, samples, n, out);

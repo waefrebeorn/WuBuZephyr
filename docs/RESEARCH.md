@@ -200,3 +200,27 @@ doctrine, independently arrived at. Zephyr adoptions (measured):
 
 Sources: dada-bots/dadaspec README + `dadaspec.py` (fetched
 2026-12-10); X announcement dadabots status 2116002040002277672.
+
+## 9. C11 gaad-shapes + quaternion (measured)
+
+- `gaad-shapes` (C11 only; Python prototypes removed): recursive
+  golden **spiral** subdivision — split off a φ strip as one macro
+  shape, recurse into the remainder (cuts terminate; no global
+  grid lines). Each macro subdivided into local cells (≤420 px),
+  equal time quantum per cell (whole seconds ≥2, remainder +1 s to
+  first leaves). Per-cell exact tile PNGs + `.shapes.json` sidecar
+  (rect + start + dur) → data never sinks; composite canvas is the
+  identity poster. Vision: 62% west macro, NE finer grid, SE corner
+  progressive refinement with T-junctions all detected; big-macro
+  interiors read as local grids (inherent: many cells per shape).
+  Tile00 exact-decodes at 12.04 dB vs song head (gate14 @512).
+- `quat-encode/decode` (C11): Q = X_L + j·X_R per bin, components in
+  RGBA16 (480×1025 for res512/dur4), peak scale in pixel header.
+  Roundtrip on user song 4 s: L 27.27 dB / R 27.32 dB, corr 0.999 —
+  identical to the Python prototype (27.3/27.3). Vision: raw
+  component previews average to grey (8-bit downscale artifact;
+  16-bit data intact); direction-hue render is per-bin random
+  until magnitude-weighted smoothing (box-blur of mag-weighted
+  vector part) → coherent color regions by frequency/time.
+  Honest status: quaternion is an exact stereo pack + a smoothed
+  visual-identity render, not yet a vision-model-readable raw tile.

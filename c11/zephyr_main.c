@@ -556,6 +556,172 @@ static int do_poster_encode(const char *in_wav, const char *out_png, ZephyrParam
     return 0;
 }
 
+
+/* ---- GAAD shapes: spiral golden subdivision, per-leaf exact tile files ---- */
+typedef struct { int x, y, w, h; } ShapeLeaf;
+static void shape_recurse(ShapeLeaf *lv, int *n, int cap, int x, int y, int w, int h, int depth)
+{
+    const double PHI = 1.6180339887498949;
+    if (depth >= 10 || (w < 150 || h < 150) || *n >= cap) {
+        if (*n < cap) { lv[*n].x = x; lv[*n].y = y; lv[*n].w = w; lv[*n].h = h; (*n)++; }
+        return;
+    }
+    /* TRUE spiral: split off a golden strip as ONE leaf; recurse only into
+       the remaining sub-rectangle (cuts terminate -- no full-length lines
+       crossing the whole canvas, cuts never align into a grid). */
+    if (w >= h) {
+        int w1 = (int)((double)w / PHI);           /* strip width */
+        if (*n < cap) { lv[*n].x = x; lv[*n].y = y; lv[*n].w = w1; lv[*n].h = h; (*n)++; }
+        shape_recurse(lv, n, cap, x + w1, y, w - w1, h, depth + 1);
+    } else {
+        int h1 = (int)((double)h / PHI);           /* strip height */
+        if (*n < cap) { lv[*n].x = x; lv[*n].y = y; lv[*n].w = w; lv[*n].h = h1; (*n)++; }
+        shape_recurse(lv, n, cap, x, y + h1, w, h - h1, depth + 1);
+    }
+}
+
+static int do_gaad_shapes_encode(const char *in_wav, const char *out_png, ZephyrParams *p, int poster)
+{
+    float *ch; int nch, sr; size_t frames;
+    if (zephyr_wav_read(in_wav, &ch, &nch, &sr, &frames)) { fprintf(stderr, "cannot read %s\n", in_wav); return 1; }
+    p->sample_rate = sr;
+    int T = p->res;
+    ShapeLeaf macros[64]; int nmac = 0;
+    shape_recurse(macros, &nmac, 64, 0, 0, poster, poster, 0);
+    /* subdivide each golden macro-shape into local cells (<= ~420 px):
+       macro boundaries carry the spiral; cells inside are local grids. */
+    ShapeLeaf lv[512]; int nlv = 0;
+    for (int mi = 0; mi < nmac; ++mi) {
+        ShapeLeaf L = macros[mi];
+        int nx = (L.w + 419) / 420; if (nx < 1) nx = 1;
+        int ny = (L.h + 419) / 420; if (ny < 1) ny = 1;
+        for (int cy = 0; cy < ny && nlv < 512; ++cy)
+            for (int cx = 0; cx < nx && nlv < 512; ++cx) {
+                lv[nlv].x = L.x + cx * L.w / nx;
+                lv[nlv].y = L.y + cy * L.h / ny;
+                lv[nlv].w = (cx + 1) * L.w / nx - cx * L.w / nx;
+                lv[nlv].h = (cy + 1) * L.h / ny - cy * L.h / ny;
+                nlv++;
+            }
+    }
+    if (!nlv) { free(ch); return 1; }
+    /* per-leaf time quantum: whole seconds, >=2 s, remainder +1 s to first leaves */
+    int total_s = (int)(frames / (size_t)sr);
+    int base = total_s / nlv; if (base < 2) base = 2;
+    int rem = total_s - base * nlv;
+    int nch_out = p->channels >= 4 ? 4 : 3;
+    uint16_t *canvas = (uint16_t *)calloc((size_t)poster * poster * (size_t)nch_out, sizeof(uint16_t));
+    uint16_t *tile = (uint16_t *)malloc(sizeof(uint16_t) * (size_t)T * T * (size_t)nch_out);
+    if (!canvas || !tile) { free(ch); free(canvas); free(tile); return 1; }
+    /* json sidecar path: <out>.shapes.json */
+    char jpath[1024]; snprintf(jpath, sizeof jpath, "%s.shapes.json", out_png);
+    FILE *jf = fopen(jpath, "w");
+    if (jf) fprintf(jf, "{\n  \"codec\": \"Zephyr-HD GAAD shapes (C11)\",\n  \"canvas\": [%d, %d],\n  \"tile_res\": %d,\n  \"sample_rate\": %d,\n  \"channels\": %d,\n  \"tiles\": [\n", poster, poster, T, sr, nch);
+    size_t cursor = 0;
+    int nwrote = 0;
+    for (int i = 0; i < nlv; ++i) {
+        int dsec = base + (i < rem ? 1 : 0);
+        size_t segf = (size_t)sr * (size_t)dsec;
+        if (cursor >= frames) break;
+        ZephyrParams tp = *p; tp.duration_secs = dsec;
+        /* per-tile exact file */
+        char tpath[1024];
+        {
+            char dirp[1024]; snprintf(dirp, sizeof dirp, "%s", out_png);
+            char *dot = strrchr(dirp, '.'); if (dot) *dot = 0;
+            snprintf(tpath, sizeof tpath, "%s_tile%02d.png", dirp, i);
+        }
+        int tile_ok = 1;
+        for (int c = 0; c < nch; ++c) {
+            float *segbuf = (float *)calloc(segf, sizeof(float));
+            if (!segbuf) { tile_ok = 0; break; }
+            size_t avail = frames - cursor < segf ? frames - cursor : segf;
+            memcpy(segbuf, ch + (size_t)c * frames + cursor, avail * sizeof(float));
+            if (zephyr_encode_gen(&tp, segbuf, segf, tile)) { free(segbuf); tile_ok = 0; break; }
+            free(segbuf);
+            if (c == 0) {
+                if (zephyr_png_write_gen(tpath, tile, T, T, nch_out, tp.depth == 16 ? 16 : 8)) tile_ok = 0;
+            }
+            /* blit tile (nearest) into leaf rect of composite */
+            if (c < nch) {
+                int lx = lv[i].x, ly = lv[i].y, lw = lv[i].w, lh = lv[i].h;
+                for (int yy = 0; yy < lh; ++yy) {
+                    int ty = yy * T / lh;
+                    for (int xx = 0; xx < lw; ++xx) {
+                        int tx = xx * T / lw;
+                        const uint16_t *spx = tile + ((size_t)ty * T + tx) * (size_t)nch_out;
+                        uint16_t *dpx = canvas + ((size_t)(ly + yy) * poster + (lx + xx)) * (size_t)nch_out;
+                        for (int cc = 0; cc < nch_out; ++cc) dpx[cc] = spx[cc];
+                    }
+                }
+            }
+        }
+        if (jf && tile_ok) {
+            const char *bn = strrchr(tpath, '/'); bn = bn ? bn + 1 : tpath;
+            fprintf(jf, "    {\"i\": %d, \"rect\": [%d, %d, %d, %d], \"start_s\": %.3f, \"dur_s\": %d, \"file\": \"%s\"}%s\n",
+                    i, lv[i].x, lv[i].y, lv[i].w, lv[i].h, (double)cursor / sr, dsec, bn, i + 1 < nlv ? "," : "");
+        }
+        cursor += segf;
+        if (tile_ok) nwrote++;
+    }
+    if (jf) { fprintf(jf, "  ]\n}\n"); fclose(jf); }
+    free(ch); free(tile);
+    int rc = zephyr_png_write_gen(out_png, canvas, poster, poster, nch_out, p->depth == 16 ? 16 : 8);
+    free(canvas);
+    if (rc) { fprintf(stderr, "cannot write %s\n", out_png); return 1; }
+    printf("gaad-shapes encoded %d tiles -> %s (+ per-tile files + %s)\n", nwrote, out_png, jpath);
+    return 0;
+}
+
+static int do_quat_encode(const char *in_wav, const char *out_png, ZephyrParams *p)
+{
+    float *ch; int nch, sr; size_t frames;
+    if (zephyr_wav_read(in_wav, &ch, &nch, &sr, &frames)) { fprintf(stderr, "cannot read %s\n", in_wav); return 1; }
+    if (nch < 2) { fprintf(stderr, "quat-encode needs stereo input\n"); free(ch); return 1; }
+    p->sample_rate = sr;
+    /* tile duration: use p->duration_secs worth of samples (pad/truncate) */
+    size_t want = (size_t)sr * (size_t)p->duration_secs;
+    float *L = (float *)calloc(want, sizeof(float)), *R = (float *)calloc(want, sizeof(float));
+    int W = 0, H = 0;
+    int frames_q = p->res - 32;
+    int bins = p->n_fft / 2 + 1;
+    uint16_t *img = (uint16_t *)malloc(sizeof(uint16_t) * (size_t)frames_q * (size_t)bins * 4);
+    if (!L || !R || !img) { free(ch); free(L); free(R); free(img); return 1; }
+    size_t cp = frames < want ? frames : want;
+    memcpy(L, ch, cp * sizeof(float));
+    memcpy(R, ch + frames, cp * sizeof(float));
+    int rc = zephyr_encode_quat(p, L, R, want, img, &W, &H);
+    free(L); free(R); free(ch);
+    if (rc) { free(img); return 1; }
+    rc = zephyr_png_write_gen(out_png, img, W, H, 4, 16);
+    free(img);
+    if (rc) { fprintf(stderr, "cannot write %s\n", out_png); return 1; }
+    printf("quat-encoded -> %s (%dx%d RGBA16)\n", out_png, W, H);
+    return 0;
+}
+
+static int do_quat_decode(const char *in_png, const char *out_wav, ZephyrParams *p)
+{
+    uint16_t *img; int W, H, nch, depth;
+    if (zephyr_png_read_gen(in_png, &img, &W, &H, &nch, &depth)) { fprintf(stderr, "cannot read %s\n", in_png); return 1; }
+    if (nch != 4 || depth != 16) { fprintf(stderr, "quat-decode needs RGBA16\n"); free(img); return 1; }
+    size_t n = (size_t)p->sample_rate * (size_t)p->duration_secs;
+    float *L = (float *)malloc(sizeof(float) * n), *R = (float *)malloc(sizeof(float) * n);
+    if (!L || !R) { free(img); free(L); free(R); return 1; }
+    int rc = zephyr_decode_quat(p, img, W, H, L, R, n);
+    free(img);
+    if (rc) { free(L); free(R); return 1; }
+    float *both = (float *)malloc(sizeof(float) * n * 2);
+    if (!both) { free(L); free(R); return 1; }
+    memcpy(both, L, n * sizeof(float)); memcpy(both + n, R, n * sizeof(float));
+    free(L); free(R);
+    rc = zephyr_wav_write(out_wav, both, 2, p->sample_rate, n, 1);
+    free(both);
+    if (rc) { fprintf(stderr, "cannot write %s\n", out_wav); return 1; }
+    printf("quat-decoded -> %s\n", out_wav);
+    return 0;
+}
+
 static int poster_sidecar_val(const char *txt, const char *key)
 {
     const char *q = strstr(txt, key);
@@ -640,7 +806,10 @@ int main(int argc, char **argv)
             "  atmos-encode in.wav out.png [--res N] [--legacy]\n"
             "  atmos-decode in.png out.wav\n"
             "  poster-encode in.wav out.png --poster 2048 --res 512 [--dur 4]\n"
-            "  poster-decode in.png out.wav\n");
+            "  poster-decode in.png out.wav\n"
+            "  gaad-shapes in.wav out.png --poster 2048 --res 512\n"
+            "  quat-encode in.wav out.png [--res N] [--dur 4]\n"
+            "  quat-decode in.png out.wav\n");
         return 2;
     }
     ZephyrParams p; zephyr_default_params(&p);
@@ -669,6 +838,9 @@ int main(int argc, char **argv)
     if (!strcmp(cmd, "atmos-decode")) return do_atmos_decode(in, out, &p);
     if (!strcmp(cmd, "poster-encode")) return do_poster_encode(in, out, &p, poster_px);
     if (!strcmp(cmd, "poster-decode")) return do_poster_decode(in, out, &p);
+    if (!strcmp(cmd, "gaad-shapes")) return do_gaad_shapes_encode(in, out, &p, poster_px);
+    if (!strcmp(cmd, "quat-encode")) return do_quat_encode(in, out, &p);
+    if (!strcmp(cmd, "quat-decode")) return do_quat_decode(in, out, &p);
     fprintf(stderr, "unknown command %s\n", cmd);
     return 2;
 }

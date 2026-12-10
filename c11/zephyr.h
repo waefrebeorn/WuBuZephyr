@@ -64,6 +64,10 @@ int zephyr_encode_gen(const ZephyrParams *p, const float *samples, size_t n,
                       uint16_t *out);
 int zephyr_decode_gen(const ZephyrParams *p, const uint16_t *px, float *samples_out);
 size_t zephyr_tile_samples(const uint16_t *rgb, int w, int nch, float maxv);
+int zephyr_encode_quat(const ZephyrParams *p, const float *chL, const float *chR,
+                       size_t n, uint16_t *out_rgba16, int *W, int *H);
+int zephyr_decode_quat(const ZephyrParams *p, const uint16_t *rgba16, int W, int H,
+                       float *outL, float *outR, size_t n);
 
 /* PNG (RGB8, color type 2): writer uses stored DEFLATE blocks (valid PNG,
  * no zlib dependency); reader implements full inflate (stored/fixed/
