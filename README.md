@@ -187,10 +187,49 @@ MIT — see [LICENSE](LICENSE).
 | 4 | `--gate 4` | basin-norm | per-basin normalization (DADASPEC-style), peaks in header |
 | 8 | `--gate 8` | freq-flip | bass at bottom (standard spectrogram) |
 | 16 | `--gate 16` | jpeg-safe | 8×8 block-averaged magnitude + GL phase rebuild |
+| 32 | `--gate 32` | thermal | plasma-RGB magnitude + alpha=phase (RGBA; needs alpha-capable transport: PNG/WebP) |
+| 64 | `--gate 64` | grey-mag | R=G=B=magnitude; survives JPEG 4:2:0 spectrally (+ `--gl 64` decode) |
+| 1024 | `--gate 1024` | readability | 50 dB basin window + noise-floor guard (implies basin bit; with 32+8 = 1068) |
 
-Recommended AI/vision config: `--gate 14 --res 1024`. Transport:
-`--gate 24`. Also: `--depth16` (16-bit PNG), `--alpha-resid`
+Recommended readable config: `--gate 1068 --depth16` (thermal spectrogram
+tiles humans/VLMs can read; fidelity-neutral). Fidelity config:
+`--gate 14 --res 1024`. Transport: `--gate 64 --gl 64` (4:2:0 spectral
+tier). Also: `--depth16` (16-bit PNG), `--alpha-resid`
 (alpha = magnitude residual), `--pred` (predictive phasor —
 measured dominated, research only), `--gl N` (Griffin-Lim decode
 iterations), `--dur 8` (8 s tiles). Full variety catalog:
-`docs/CATALOG.md`. Research: `docs/RESEARCH.md`.
+`docs/CATALOG.md`. Research: `docs/RESEARCH.md`, `docs/RESEARCH_100.md`,
+transport/cram laws: `docs/IMAGE_COMPRESSION.md`.
+
+## Current state (measured, catalog rows 25-42)
+
+Every v2 tile now carries **vision furniture** in decoder-free zones
+(zero measured damage: test SNRs and legacy bytes identical):
+QR-style finder targets, a plasma calibration ramp + gray patches,
+per-second **warmth blocks** (spectral centroid → color temperature),
+**onset spikes** (masked spectral flux), and second ticks. The whole
+vision layer stays readable after JPEG q75 4:2:0.
+
+Poster layouts in `gaad-shapes` (per-tile exact PNGs + JSON sidecar;
+composite is the map, tiles are the data):
+
+- **golden cascade** (default): φ-guillotine subdivision, golden-*time*
+  durations, fractal-mini whole-canvas embedded in the smallest leaf.
+- **`--hilbert`**: pow2 grid in Hilbert-curve order — measured best
+  locality on real music (corr 0.304 vs row-major 0.066), path-continuous.
+- **`--mixed-res`**: per-leaf 512/1024 matched to leaf display size.
+- **`--octave`**: hi-res 1024 companion file per tile (+5.7…+7.5 dB).
+
+Flagship artifact (full 187 s song): Hilbert 3168×1960 `--gate 1068`,
+64 tiles + 64 octave companions; tile0 10.05 dB (lo) → 16.73 dB (hi).
+
+Transport laws (honest, no cheating): phasor packs survive JPEG
+4:4:4 at PNG parity and die at 4:2:0 (subsampling, not DCT, is the
+killer); thermal packs need alpha (PNG/WebP-lossless parity); grey-mag
++ GL is the 4:2:0 spectral-survival tier. Failed experiments
+(block-chroma, YCbCr-native, block-8) are documented in the catalog.
+
+Stereo spatial pack: `quat-encode`/`quat-decode` (Q = L + jR, RGBA16,
+27.3 dB round-trip) and `quat-vision` (Marshall mapping: brightness =
+magnitude, hue = IID pan, saturation = IPD coherence, log-freq warp).
+
