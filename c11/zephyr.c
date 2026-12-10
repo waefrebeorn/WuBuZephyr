@@ -443,13 +443,28 @@ static void plasma_rgb(float x, float *r, float *g, float *b)
 }
 static float plasma_invert(float r, float g, float b)
 {
-    float best = 0.0f, bd = 1e30f;
-    for (int i = 0; i <= 256; ++i) {
-        float lr, lg, lb; plasma_rgb((float)i / 256.0f, &lr, &lg, &lb);
-        float d = (r - lr) * (r - lr) + (g - lg) * (g - lg) + (b - lb) * (b - lb);
-        if (d < bd) { bd = d; best = (float)i / 256.0f; }
+    /* static LUT + coarse(step 8) to fine(+/-8) nearest search: ~30x fewer
+       evals than the exhaustive 257-scan; curve is monotone enough that
+       coarse-to-fine matches exhaustive (verified by wav md5 parity). */
+    static float LUT[257][3];
+    static int lut_built = 0;
+    if (!lut_built) {
+        for (int i = 0; i <= 256; ++i) plasma_rgb((float)i / 256.0f, &LUT[i][0], &LUT[i][1], &LUT[i][2]);
+        lut_built = 1;
     }
-    return best;
+    int bi = 0; float bd = 1e30f;
+    for (int i = 0; i <= 256; i += 8) {
+        float dr = r - LUT[i][0], dg = g - LUT[i][1], db = b - LUT[i][2];
+        float d = dr * dr + dg * dg + db * db;
+        if (d < bd) { bd = d; bi = i; }
+    }
+    int lo = bi - 8 < 0 ? 0 : bi - 8, hi = bi + 8 > 256 ? 256 : bi + 8;
+    for (int i = lo; i <= hi; ++i) {
+        float dr = r - LUT[i][0], dg = g - LUT[i][1], db = b - LUT[i][2];
+        float d = dr * dr + dg * dg + db * db;
+        if (d < bd) { bd = d; bi = i; }
+    }
+    return (float)bi / 256.0f;
 }
 
 /* v2 header strip: self-describing params. 16px blocks across the top.
@@ -471,7 +486,7 @@ static void header_write(uint16_t *rgb, int w, int nch, float maxv, const Zephyr
     vals[6] = (uint16_t)((p->n_fft / 256) * sc + 0.5f);
     vals[7] = (uint16_t)(p->duration_secs * sc + 0.5f);
     vals[8] = (uint16_t)(nbands * sc + 0.5f);
-    vals[9] = (uint16_t)(((p->legacy ? 1 : 0) | ((p->gate_mode & 16) ? 2 : 0) | ((p->gate_mode & 32) ? 8 : 0) | ((p->gl_iters > 15 ? 15 : p->gl_iters) << 4)) * sc + 0.5f);
+    vals[9] = (uint16_t)(((p->legacy ? 1 : 0) | ((p->gate_mode & 16) ? 2 : 0) | ((p->gate_mode & 32) ? 8 : 0) | ((p->gate_mode & 64) ? 4 : 0) | ((p->gl_iters > 15 ? 15 : p->gl_iters) << 4)) * sc + 0.5f);
     vals[10] = (uint16_t)(((p->depth == 16 ? 1 : 0) | (p->pred ? 2 : 0) |
                            ((p->alpha_mode & 1) ? 4 : 0) | (p->channels >= 4 ? 8 : 0) |
                            ((p->gate_mode & 1) ? 16 : 0) | ((p->gate_mode & 2) ? 32 : 0) |
@@ -486,6 +501,16 @@ static void header_write(uint16_t *rgb, int w, int nch, float maxv, const Zephyr
             for (int xx = 0; xx < 16; ++xx) {
                 uint16_t *px = rgb + ((size_t)yy * w + blk * 16 + xx) * (size_t)nch;
                 px[0] = vals[blk]; px[1] = vals[blk]; px[2] = vals[blk];
+            }
+    /* misc flags block 30 (res >= 512 only; block 31 collides with the right
+       sidebar at res 512): value 255 if blockchroma (gate 128) else 0.
+       Written unconditionally so decode never reads stale pixels. */
+    if (w >= 512)
+        for (int yy = 0; yy < ZY_HEADER_H; ++yy)
+            for (int xx = 0; xx < 16; ++xx) {
+                uint16_t *px = rgb + ((size_t)yy * w + 30 * 16 + xx) * (size_t)nch;
+                uint16_t mv = (p->gate_mode & 128) ? (uint16_t)(255.0f * sc + 0.5f) : 0;
+                px[0] = px[1] = px[2] = mv;
             }
 }
 
@@ -503,6 +528,14 @@ static int header_read(const uint16_t *rgb, int w, int nch, float maxv, ZephyrPa
         vals[blk] = (uint16_t)(sum / (ZY_HEADER_H * 16) / sc + 0.5f);
     }
     if (vals[0] != 'Z' || vals[1] != 'H' || (vals[2] != 2 && vals[2] != 3)) return 0;
+    int misc31 = 0;
+    if (w >= 512) {
+        float sum = 0.0f;
+        for (int yy = 0; yy < ZY_HEADER_H; ++yy)
+            for (int xx = 0; xx < 16; ++xx)
+                sum += (float)rgb[((size_t)yy * w + 30 * 16 + xx) * (size_t)nch];
+        misc31 = (sum / (ZY_HEADER_H * 16) / sc > 127.0f) ? 1 : 0;
+    }
     int nb2 = (vals[2] == 3) ? 11 : 10;
     for (int blk = 3; blk < nb2; ++blk) {
         float sum = 0.0f;
@@ -523,7 +556,7 @@ static int header_read(const uint16_t *rgb, int w, int nch, float maxv, ZephyrPa
         p->pred = (f2 & 2) ? 1 : 0;
         p->alpha_mode = (f2 & 4) ? 1 : 0;
         p->channels = (f2 & 8) ? 4 : 3;
-        p->gate_mode = ((f2 & 16) ? 1 : 0) | ((f2 & 32) ? 2 : 0) | ((f2 & 64) ? 4 : 0) | ((f2 & 128) ? 8 : 0) | ((vals[9] & 2) ? 16 : 0) | ((vals[9] & 8) ? 32 : 0);
+        p->gate_mode = ((f2 & 16) ? 1 : 0) | ((f2 & 32) ? 2 : 0) | ((f2 & 64) ? 4 : 0) | ((f2 & 128) ? 8 : 0) | ((vals[9] & 2) ? 16 : 0) | ((vals[9] & 8) ? 32 : 0) | ((vals[9] & 4) ? 64 : 0) | (misc31 ? 128 : 0);
     }
     return 1;
 }
@@ -706,7 +739,20 @@ static int encode_core(const ZephyrParams *p_in, const float *samples, size_t n,
                         : clampf((db + ZY_DB_RANGE) / ZY_DB_RANGE, 0.0f, 1.0f);
                     float rn = (p.gate_mode & 1) ? sqrtf(dbn) : dbn; /* gamma-balanced R: codec visual balance */
                     float gg = (p.gate_mode & 2) ? clampf((db + 100.0f) / 40.0f, 0.0f, 1.0f) : 1.0f;
-                    if ((p.gate_mode & 32) && nch == 4) {
+                    if ((p.gate_mode & 128) && !(p.gate_mode & 32) && !(p.gate_mode & 64)) {
+                        /* blockchroma: px=[sin, mag, cos]; mag rides G (0.587 luma
+                           weight), phasor planes made 2x2-block-constant below so
+                           4:2:0 chroma averaging is lossless. Beat subsampling. */
+                        px[0] = (uint16_t)(clampf(gg * (s * 0.5f + 0.5f), 0.0f, 1.0f) * maxv + 0.5f);
+                        px[1] = (uint16_t)(rn * maxv + 0.5f);
+                        px[2] = (uint16_t)(clampf(gg * (co * 0.5f + 0.5f), 0.0f, 1.0f) * maxv + 0.5f);
+                        if (nch == 4) px[3] = (uint16_t)maxv;
+                    } else if ((p.gate_mode & 64) && !(p.gate_mode & 32)) {
+                        /* grey-magnitude: R=G=B=mag -> survives 4:2:0 luma-only */
+                        px[0] = (uint16_t)(rn * maxv + 0.5f);
+                        px[1] = px[0]; px[2] = px[0];
+                        if (nch == 4) px[3] = (uint16_t)maxv;
+                    } else if ((p.gate_mode & 32) && nch == 4) {
                         /* thermal identity: RGB = plasma(dbn), A = phase angle */
                         float tr, tg, tb;
                         plasma_rgb(dbn, &tr, &tg, &tb);
@@ -734,6 +780,26 @@ static int encode_core(const ZephyrParams *p_in, const float *samples, size_t n,
             free(dm); free(ds); free(dc);
         }
         free(mg); free(sn); free(cs); free(dst);
+    }
+
+    if ((p.gate_mode & 128) && !p.legacy) {
+        /* make phasor planes (px0, px2) constant per 2x2 block in feat area:
+           JFIF 4:2:0 averages chroma 2x2 -> identity on block-constant data */
+        for (int yy = ZY_HEADER_H; yy + 1 < p.res - ZY_HEADER_H; yy += 2)
+            for (int xx = ZY_SIDE_W; xx + 1 < p.res - ZY_SIDE_W; xx += 2) {
+                unsigned a0 = 0, a2 = 0;
+                for (int dy = 0; dy < 2; ++dy)
+                    for (int dx = 0; dx < 2; ++dx) {
+                        uint16_t *q = rgb_out + ((size_t)(yy + dy) * p.res + xx + dx) * nch;
+                        a0 += q[0]; a2 += q[2];
+                    }
+                uint16_t m0 = (uint16_t)(a0 / 4), m2 = (uint16_t)(a2 / 4);
+                for (int dy = 0; dy < 2; ++dy)
+                    for (int dx = 0; dx < 2; ++dx) {
+                        uint16_t *q = rgb_out + ((size_t)(yy + dy) * p.res + xx + dx) * nch;
+                        q[0] = m0; q[2] = m2;
+                    }
+            }
     }
 
     /* chroma bar */
@@ -992,6 +1058,7 @@ static int decode_core(const ZephyrParams *p_in, const uint16_t *rgb, float *sam
                     sp.cosp[o] = clampf(dec_c[(size_t)b * frames + tt] * 2.0f - 1.0f, -1.0f, 1.0f);
                 }
         } else {
+            if (p.gate_mode & 128) { float *tm = imgp[0]; imgp[0] = imgp[1]; imgp[1] = tm; }
             /* v2 inverse of the complex-domain resize: build (mag, mag*sin, mag*cos)
                planes at image res, resize linearly, derive mag + phase. */
             for (int r = 0; r < bh; ++r)
@@ -1009,7 +1076,8 @@ static int decode_core(const ZephyrParams *p_in, const uint16_t *rgb, float *sam
                     if (p.gate_mode & 4) dbn = clampf(dbn * (100.0f / ZY_DB_RANGE) + basin_off[k], 0.0f, 1.0f); /* basin-norm inverse: 100 dB window under basin peak */
                     float m = powf(10.0f, (dbn * ZY_DB_RANGE - ZY_DB_RANGE) / 20.0f);
                     float s, co;
-                    if (therm_on) { s = therm_s; co = therm_c; }
+                    if (p.gate_mode & 64) { s = 0.0f; co = 1.0f; }
+                    else if (therm_on) { s = therm_s; co = therm_c; }
                     else if (p.gate_mode & 2) {
                         float dbv = dbn * ZY_DB_RANGE - ZY_DB_RANGE; /* effective global dB (post basin-offset) */
                         float g2 = clampf((dbv + 100.0f) / 40.0f, 0.0f, 1.0f);

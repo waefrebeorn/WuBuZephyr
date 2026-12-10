@@ -95,3 +95,9 @@ per TF bin the bed's directional content is one quaternion.
 
 | 19 | **Thermal magnitude** `--gate 32` (forces RGBA) | PNG-exact, JPEG-fragile | RGB = plasma(dbn), A = phase angle (16-bit); measured 12.23 dB @512 song4 (= base parity); magnitude identity heat-readable by design, vision-check pending cleaner render | pairs with phasor tiles: thermal for eyes, phasor for ears |
 | 20 | **Quaternion-vision render** `--cmd quat-vision` | Display tier | C11 magnitude-weighted smoothed direction hue from quat tile; vision: hue washes grey on broadband music, cutoff line + temporal bands read; IPD-wound v2 queued (RESEARCH_100 #63) | identity render of row 17 data |
+
+| 21 | **Grey-magnitude luma** `--gate 64` (+GL decode) | Transport T3 | R=G=B=magnitude (flat chroma) survives 4:2:0 by construction; measured JPEG q75-q90 4:2:0 logspec 0.164-0.170 FLAT, GL64 PNG logspec 0.162; waveform SNR ~0 by design (phase rebuilt) | spectral-identity tier for photo paths that force subsampling |
+| 22 | **JPEG 4:4:4 photo transport** (encode-side preset) | Transport T2 | phasor/thermal survive q95 4:4:4 (11.8 dB vs PNG 12.24); subsampling is the killer not DCT (q95 4:2:0 = 0.54 dB); same-QF double compression idempotent (10.98 vs 10.89) | pre-encode tiles 4:4:4 q95 <=2560px for photo semantics; see docs/IMAGE_COMPRESSION.md |
+
+| 23 | **Block-chroma** `--gate 128` | FAILED/dominated | mag in G + 2x2-constant phasor R/B; measured PNG 3.77 dB, JPEG420 -1.86 dB — Cb/Cr coupling through G + phasor averaging mush; kept documented, grey (row 21) is the real T3 | do not use; YCbCr-native variant queued [W] (IMAGE_COMPRESSION S7) |
+| 24 | **GAAD golden canvas+time** `--poster WxH --golden-time` | C11 built | non-square golden canvas (3168x1960 measured), phi-decay durations along spiral (cram-capped 8s@512), fractal mini whole-in-smallest-leaf (vision: Droste recursion reads); spiral interior still reads grid (open) | poster identity tier; docs/IMAGE_COMPRESSION.md S9 |

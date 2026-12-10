@@ -1,0 +1,311 @@
+# All Image Compression — reference + Zephyr transport design
+
+Researched 2026-12-10. Every family below is mapped to what it does to
+Zephyr payloads (phasor G/B channels, magnitude R, thermal RGB-as-magnitude,
+grey magnitude, quat components, sync ticks, header blocks). Measured Zephyr
+numbers are marked **[Z]**; the rest are sourced reference values.
+
+## 0. The shared anatomy
+
+Every codec is some subset of: **predict → transform → quantize → entropy-code**.
+
+- *Prediction* decorrelates (neighbors copy/estimate; store residual).
+- *Transform* concentrates energy (DCT 8×8, wavelets, lapped, squeeze).
+- *Quantization* is the ONLY lossy step in most designs (deadzone → zeros).
+- *Entropy coding* is always lossless (Huffman / arithmetic / ANS / LZ+Huff).
+
+Design law for Zephyr: **quantization is tolerable, subsampling is death,
+statistical regeneration is total death** — measured below.
+
+## 1. Lossless families
+
+### PNG (DEFLATE + per-row filters)
+Filters: None/Sub/Up/Average/Paeth (Paeth = nearest of left/above/upper-left
+predictor). Wrong filter choice inflates size 10–30%. zlib level 9 + adaptive
+filtering is the default best; Zopfli re-encode −3–8% more, much slower
+(zopflipng); optipng/oxipng −5–15%. Adam7 interlace exists (platforms ignore).
+**Zephyr**: archival tier. Our C11 writer uses stored DEFLATE (correct,
+not optimal) — a zopfli/libdeflate pass is a pure size win, zero risk.
+[Z] our PNG sizes are the *uncompressed-ish* upper bound.
+
+### JPEG-LS (LOCO-I, MED predictor + Golomb)
+Beats PNG by 5–11% on natural images (Waterloo set). Context-adaptive
+median-edge prediction. No mainstream platform support. [C] reference only.
+
+### WebP Lossless (VP8L)
+Reversible transforms (14 spatial predictors chosen by green channel per
+block, color transform, palette, pixel packing) → LZ77 (2D distances) +
+canonical Huffman. ~15–25% smaller than PNG typically.
+**Zephyr**: good archival alternative where PNG size matters; exact.
+
+### JPEG XL Modular (lossless mode)
+Self-correcting weighted predictor + MA-tree contexts, RCT (reversible
+color transform), palette/delta-palette, **Squeeze** (reversible Haar-like
+wavelet), entropy = {plain, prefix-Huffman, ANS/rANS} × {no-LZ, LZ77},
+smallest wins per image. Slowest setting beats PNG by ~18% on photo sets.
+**Zephyr**: best lossless still-image codec available; archival T0 alt.
+
+### FLIF (MANIAC) — superseded by JPEG XL
+Meta-adaptive near-zero integer arithmetic coding; claimed PNG/WebP/JPEG2000
+lossless wins in its era. Historical. [C]
+
+### QOI (Quite OK Image)
+Byte-tag stream (index/diff/luma/run ops), 162 MP/s encode vs libpng 5.5 MP/s;
+size between libpng and stb_image_write. Terrible ratio, glorious speed.
+**Zephyr idea**: a QOI-*style* streaming tile dump for live/joiner joins. [C]
+
+### Context-mixing frontier (Komla, FMT)
+Komla: 6.4% smaller than JPEG XL −e10, 15.7% < WebP-lossless, 34.8% < PNG;
+JPEG recompression 24.7% (Lepton 21–23%, Brunsli 20.3%, packJPG 20.9%).
+FMT: fixed-parallel-step GPU codec, Pareto-beats all on size+speed on-GPU. [W]
+
+### JPEG recompression (Lepton / Brunsli / packJPG)
+Losslessly transcode *JPEG DCT coefficients* with learned/structured entropy
+models: −17–23% size, byte-exact coefficients. **Zephyr lesson**: DCT-domain
+entropy modeling is where the remaining 20% lives; a Zephyr-native
+"DCT-coefficient poster" could ride this directly. [C]
+
+### EXR lossless (ZIP16 / PIZ / PXR24-exact)
+ZIP: horizontal-difference + zlib on 16-scanline blocks (photos → 45–55%).
+PIZ: wavelet + Huffman (grainy images). PXR24: exact for HALF/UINT, ~3e-5
+rel err for FLOAT. **Zephyr**: EXR-ZIP half = archival poster format with
+float headroom (values >1.0 legal — phasor planes unclamped!). [B]
+
+## 2. Lossy families
+
+### JPEG (baseline + progressive)
+8×8 DCT → scalar quantization (quality-scaled tables stored in file) →
+zigzag RLE + Huffman. Independent controls: **quality (tables) ≠ sampling
+(factors)** — q100 with 4:2:0 still loses chroma (Pillow defaults subsample!).
+- 4:4:4 / 4:2:2 / 4:2:0 / 4:1:1 = chroma planes at (1,1)/(2,1)/(2,2)/(4,1).
+- Measured (product photos, same tables): 4:2:0 costs **+21% edge error for
+  −15.6% bytes**; at equal bytes 4:4:4 wins at EVERY quality; greyscale image
+  → chroma error exactly 0.000 (flat planes, nothing to average).
+- Restart markers + progressive spectral selection exist (error resilience /
+  progressive render). Arithmetic coding rare.
+**[Z] measured on Zephyr tiles (song 4 s, 512):**
+| transport | base phasor SNR | thermal SNR |
+|---|---|---|
+| PNG | 12.24 | 12.23 |
+| JPEG q98 4:4:4 | 12.19 | 12.14 |
+| JPEG q95 4:4:4 | 11.82 | 11.79 |
+| JPEG q90 4:4:4 | 10.89 | 10.15 |
+| JPEG q95 4:2:0 | 0.54 | 0.52 |
+| JPEG q82 4:2:0 | 0.51 | 0.52 |
+| q90 4:4:4 ×2 (double) | 10.98 | — |
+| q82 4:2:0 ×2 | −0.14 | — |
+**Law: subsampling destroys phasor at ANY quality (−11.7 dB); 4:4:4 keeps
+full decode to q90. Same-QF double compression is idempotent (lattice).**
+
+### JPEG 2000 (wavelet + EBCOT)
+DWT (5/3 reversible lossless / 9/7 irreversible) → codeblocks (64×64) coded
+bit-plane by bit-plane with context arithmetic coding → embedded quality
+layers + resolution levels + precincts (spatial random access) + tiles.
+Decode can stop at ANY truncation point (SNR/resolution scalable stream).
+**Zephyr**: the *streaming poster* blueprint — one JP2 carries every
+resolution tier; precinct = our tile. No platform support. [C]
+
+### WebP lossy (VP8 intra)
+16×16 macroblocks, directional intra-prediction from already-decoded
+neighbors (V/H/DC/TrueMotion + 4×4 sub-modes), integer DCT/WHT residual,
+probability-model entropy. ~25–35% smaller than JPEG at matched quality.
+**[Z]** gauntlet includes webp85 (pending results). Prediction smoothing is
+expected to hurt phasor less than subsampling but more than JPEG-444.
+
+### AVIF (AV1 intra)
+Directional prediction (many modes), chroma-from-luma, flexible partition
+trees, DCT/ADST transforms, context arithmetic coding; 4:2:0 default,
+4:4:4 possible; 8/10/12-bit; ~40–60% smaller than JPEG at matched SSIM.
+**Film-grain synthesis: encoder strips grain, decoder REGENERATES different
+grain — pixel tests fail by design.** For Zephyr tiles (noise-like phasor
+planes = "grain"), AVIF-FGS is statistical data death. AVIF without FGS at
+4:4:4 is a candidate T2. [C]
+
+### JPEG XL VarDCT (lossy)
+XYB perceptual color (LMS-based, γ=3), varblock DCT 32/16/8 chosen to
+minimize coefficient entropy, adaptive quantization, chroma-from-luma (CfL),
+Gaborish/edge filters, noise synthesis (again: regenerated, at high q only),
+**NO chroma subsampling for fresh encodes** (ANS makes it redundant;
+subsampling exists only for lossless JPEG transcode). rANS (+optional LZ77)
+≈ arithmetic density at Huffman speed. ~48% < JPEG at SSIM 0.95 (2 MP photo).
+**Zephyr**: the principled T2 transport — phasor planes are data, XYB+VarDCT
+treats them as signal; verify with gauntlet-style test when libjxl present. [B]
+
+### EXR lossy (B44 / DWAA)
+B44: 4×4 half-blocks → 14 bytes (44%), or ~22% with luma/chroma split;
+fixed ratio regardless of content (playback-friendly). DWAA: JPEG-like DCT
+quantization over 32-scanline blocks. **Zephyr**: B44-on-phasor = bounded
+error, content-independent size — predictable posters for video. [C]
+
+### Palette quantization (PNG-8/pngquant)
+≤256 colors + dithering: −60–80% size, catastrophic for continuous phasor/
+thermal data (banding = invented contours). Never for payload planes. [C]
+
+## 3. The destroyers, ranked (for audio payloads)
+
+1. **Chroma subsampling 4:2:0** — averages 2×2 chroma; per-pixel phasor and
+   per-pixel thermal color die at any QF. [Z] −11.7 dB, flat across q75–q95.
+2. **Statistical regeneration** (AVIF film grain, JXL noise synthesis) —
+   replaces data with look-alike noise by design. Never enable on payloads.
+3. **Directional prediction smoothing** (VP8/AV1 intra) — copies neighbors;
+   phasor planes are anti-correlated by nature → residual explodes or smears.
+   [Z pending webp]
+4. **Palette quantization** — invented bands.
+5. **DCT quantization (4:4:4)** — *tolerable*: q95 costs 0.4 dB [Z].
+6. **Platform resize** (>2560 px Telegram) — resampling is a low-pass; sync
+   ticks + header survive, phasor partially survives if resize is ≥50%.
+7. **Double compression at same QF** — idempotent [Z] (lattice property:
+   requantizing multiples of Δ₁ with Δ₂=Δ₁ returns same coefficients).
+
+## 4. Platform matrix (measured/published, 2025–26)
+
+| platform | photo path | file path | notes |
+|---|---|---|---|
+| Telegram | ≤2560 px, QF≈80–87, 4:2:0, metadata stripped; may pass-through existing JPEG within limits (ACM ARES'22) | **byte-exact** (as file/document) | HD toggle keeps more pixels; Bot API sendPhoto ≤10 MB, w+h ≤10000 |
+| Discord | QF80 libjpeg-turbo, CDN thumb recompressed | original preserved (upload as file) | free ≤25 MB (2026: 20 MB chat), Nitro 500 MB |
+| WhatsApp | recompressed | byte-exact as Document | 2 GB doc limit |
+| X/Twitter | ≤4096 px class caps, JPEG/WebP | — | pre-size to cap |
+| Facebook | ≤2048 px recommended | — | aggressive |
+| Signal | ≤100 MB all | byte-exact (no recompression) | safest common carrier |
+| iMessage | 100 MB (carrier-dep), MMS fallback 1.5 MB | — | avoid MMS path |
+
+**Universal rule: "send as file/document" = byte-exact on Telegram,
+WhatsApp, Discord, Signal. Photo mode is a lossy transcode with unknown
+tables. Design T1 (file) first; T2/T3 are for when the carrier insists on
+photo semantics (feeds, previews, thumbnails).**
+
+Metadata (EXIF etc.) is stripped everywhere → all Zephyr identity must be
+in-band pixels/header (ours is: ZH header, basin peaks, sync ticks). ✓
+
+## 5. Zephyr transport design (tiers)
+
+- **T0 Archival** — PNG16 (ours) or EXR ZIP half. Byte-exact. Sizes upper-
+  bounded by stored-DEFLATE; zopfli/libdeflate/JXL-modular pass = pure win.
+- **T1 File-byte-exact** — same bytes, sent as document/file attachment.
+  Works on Telegram/WhatsApp/Discord/Signal today. *Default recommendation.*
+- **T2 Photo-444** — JPEG 4:4:4 q95 (or JXL VarDCT when available): full
+  phasor/thermal decode survives (11.8 dB [Z]). Pre-size ≤2560 px for
+  Telegram (pass-through hypothesis: ≤2560 + already-JPEG may skip
+  recompression — verify live). Same-QF idempotence: re-uploads don't degrade.
+- **T3 Luma-grey spectral** — `--gate 64` (+GL decode): magnitude in luma
+  only (R=G=B), flat chroma → survives 4:2:0 by construction. [Z] JPEG
+  q75–q90 4:2:0 logspec 0.164–0.170 flat (vs phasor 0.337); waveform SNR
+  meaningless (phase rebuilt by GL), spectral identity intact.
+- **T4 Block-magnitude** — `--gate 16` (jsafe): 8×8-block-averaged magnitude,
+  the coarsest tier; survives any DCT-grid carrier incl. resize.
+- **Poster rules**: canvas ≤2560 px for photo paths (≤4096 X); bigger posters
+  split or go T1. Tiles carry sync ticks for crop/rescue. Header in-band.
+
+## 6. Resolution & size doctrine
+
+- Tile ladder (measured): 512 = summary speed, 1024 = +3…11 dB fidelity,
+  2048 = archive (diminishing; bench3/matrix).
+- Duration per tile is the real budget: res×frames ≤ ~2·10⁵ TF cells keeps
+  decode fast; 8 s @1024 works after header-sized decode fix.
+- Poster caps are platform facts (2560/4096), not codec limits: GAAD shapes
+  canvases should be generated AT the target cap (2048 default).
+- File-size ceilings: Telegram photo 10 MB (Bot), doc 2 GB; Discord 25/500 MB;
+  Signal 100 MB. A 2048² PNG16 poster ≈ 12 MB stored-deflate → T1 or T2.
+
+## Sources (selected)
+JPEG XL spec/paper arxiv:1908.03565 + jpegxl.info glossary · Pillow
+subsampling study (benhalpern) + jpain.io chroma measurements ·
+developers.google.com webp compression + RFC 9649 · AVIF guides
+(webiano/imageguide/compresto) · JPEG 2000 Taubman & Marcellin + EPFL ·
+openexr.com Technical Introduction · qoibench (qoiformat.org) · PNG book
+ch.9 (libpng.org) · Komla/Lepton/Brunsli numbers (github paatai/Compress) ·
+double-JPEG lattice (MDPI 2025, arXiv:2211.04750) · platform matrix:
+phasm.app 15-platform study, pixohub, changethisfile limits table.
+
+
+## 7. Gauntlet results (105 runs: 3 signals x 6 modes x 6 transports)
+
+Mean over song/glockenspiel/trumpet 4 s excerpts. SNR = waveform;
+logspec = spectral-envelope distance (lower better; note smoothing can
+game logspec — read both).
+
+| mode | PNG SNR/logspec | JPG444 q95 | JPG420 q82 | JPG420 q75 | JPG420+half-resize | WebP85 |
+|---|---|---|---|---|---|---|
+| base512 | 9.28 / 0.301 | 8.48 / 0.296 | 1.35 / 0.234 | 0.22 / 0.239 | -2.17 / 0.345 | harness-fail* |
+| gate14_512 | 9.11 / 0.664 | 8.84 / 0.651 | -2.56 / 0.480 | -2.44 / 0.482 | -1.38 / 0.487 | harness-fail* |
+| thermal512 | -4.73 / 0.339 | -3.96 / 0.306 | -4.01 / 0.289 | -4.30 / 0.287 | -4.27 / 0.275 | harness-fail* |
+| grey512+GL64 | -3.87 / 0.216 | -3.77 / 0.214 | -4.23 / 0.225 | -3.88 / 0.223 | -2.99 / 0.227 | -0.00 / 0.831 |
+| jsafe512+GL64 | -2.59 / 0.299 | -2.23 / 0.294 | -2.82 / 0.305 | -2.62 / 0.303 | -3.20 / 0.328 | harness-fail* |
+| base1024 | 15.39 / 0.223 | 15.76 / 0.228 | 2.39 / 0.172 | 2.37 / 0.171 | -1.08 / 0.317 | harness-fail* |
+
+*WebP lossy rows mostly failed the harness (Pillow webp->PNG conversion
+forms our C PNG reader rejects: ctype/depth limits — reader widening is
+queued). The one success (grey) scored logspec 0.831: VP8 intra prediction
+hurts even luma-only data. Thermal SNR is meaningless after any RGB
+transport (phase lives in alpha, dropped by convert('RGB')); its logspec
+(magnitude) is the valid read, and PNG-transport thermal waveform was
+already measured good on the song excerpt (12.23 dB) — the gauntlet mean
+is dragged by transient signals, thermal+GL interaction unverified there.
+
+**Verdicts:** (1) JPG444 q95 = PNG within noise at every mode. (2) 4:2:0
+kills waveform everywhere (<=2.4 dB) but grey512 logspec stays FLAT
+(0.214-0.227) across every transport incl. half-resize — grey is the
+transport-proof spectral tier. (3) Half-resize kills phasor (base1024
+15.4 -> -1.1) — platform pixel caps bind posters tighter than bitrate.
+(4) Resolution dominates mode: base1024 > all 512 modes at every transport.
+
+### Block-chroma experiment (gate 128) — FAILED, kept as dominated variant
+Design: magnitude in G (JFIF luma weight 0.587), phasor in R/B made
+2x2-block-constant so 4:2:0 averaging is identity. Measured (song4):
+PNG 3.77 dB (2x2 phasor averaging alone costs ~8.5 dB — phase wraps
+pixel-to-pixel, averaging s/co over 2x2 is mush; corr 0.80 survives).
+JPEG q82 4:2:0: -1.86 dB corr 0.158 — dead. Root cause beyond averaging:
+JFIF Cb/Cr are linear combos involving G (Cb=-0.169R-0.331G+0.5B), so
+per-pixel magnitude in G makes chroma vary per-pixel anyway; subsampling
+averages that, leaking error into recovered R/B. A YCbCr-native encode
+(Y=mag, Cb/Cr=phasor, RGB=inverse-transform) fixes the coupling but not
+the averaging mush, and hits RGB gamut clipping. Grey+GL remains the
+correct 4:2:0 answer. Also fixed en route: header misc flags moved
+block31->block30 (block31 at res512 IS the right sidebar — phantom
+blockchroma bit corrupted all decodes; caught by gate14 SNR collapse).
+
+## 8. Temporal resolution rules & cramming
+
+Exact-map doctrine: image columns = STFT frames, frame f centered at
+round(f*(len-1)/(frames-1)). Effective hop = samples/frames.
+
+- **Overlap rule (lit):** hop <= N_F/2 (50%) standard; hop <= N_F/4 (75%)
+  typical when reconstruction quality matters. Zephyr N_F=2048 @48k:
+  quality hop <= 512 samples = 10.7 ms.
+- **Cram factor:** CF = hop_eff / (N_F/4). CF<=1 quality tier;
+  1<CF<=2 acceptable (~50-75% overlap); CF>2 under-overlapped — phase
+  incoherence grows (chirp/fast-transient failures measured).
+  Zephyr anchors: res512 dur4: frames 480, hop 400, CF 0.78 (quality).
+  res512 dur8: hop 800, CF 1.56 (tile0 above: 9.80 dB, works).
+  res1024 dur4: frames 992, hop 194, CF 0.38 (deep quality).
+  res1024 dur8: hop 387, CF 0.76. res1024 dur21: CF ~2 (hop ceiling).
+- **Samples-per-column budget:** TF cells = frames x bins <= ~5e5 keeps
+  encode/decode interactive on 1 effective core. Cramming beyond trades
+  cells for seconds: duration = cells * hop / sr — you cannot beat
+  hop >= N_F/4 without paying phase coherence. That is the cram law.
+- **Window switching (lit):** long windows resolve harmonics, short
+  windows localize transients; multi-resolution STFTs (DAFx'11) fuse
+  both — Zephyr analogue: octave-group tiles with per-group durations
+  (RESEARCH_100 #19/#32), durations halving per lower octave.
+- **Edge rule:** first/last frames lack full overlap (padding variants);
+  exact-map centers handle edges asymmetrically — put sync ticks at
+  tile edges so decoders can trim edge frames (ticks exist).
+- **Golden-time cram cap:** GAAD golden-time allocator caps tile dur at
+  8 s (res512) / 16 s (res1024) = CF<=1.56/1.51 — decay of the timeline
+  must respect the cram law or the spiral's long first tiles rot.
+
+## 9. GAAD non-square + fractal redundancy (built)
+
+- `--poster WxH` (e.g. 3168x1960, ratio 1.616 ~ phi) for gaad-shapes;
+  canvas need not be square — golden rectangle self-similarity (cut a
+  square, remainder is golden) is the subdivision invariant.
+- `--golden-time`: segment durations decay phi^(-i/3) along spiral
+  order (timeline IS the shape), tail-first reconciliation, cram-capped.
+  Needs slack: leaves x 2 s minimum must leave room for decay
+  (100 s / 45 leaves -> [8,6,2,2,...]; full songs decay fuller).
+- Fractal mini: whole canvas downscaled into the deepest smallest leaf
+  (Droste recursion) — vision-confirmed readable; per-tile files stay
+  exact (composite is identity, tiles are storage).
+- Open defect (vision): macro+cell layout still reads as uniform grid;
+  golden macro boundaries don't break column alignment. Next: per-macro
+  cell geometry from phi (not uniform <=420 px cells).
