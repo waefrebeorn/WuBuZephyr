@@ -906,6 +906,43 @@ static int encode_core(const ZephyrParams *p_in, const float *samples, size_t n,
         }
     }
 
+    if (!p.legacy) {
+        /* vision furniture v2 (zero TF damage): QR-style finders in the free
+           top header strip after basin-peak blocks (x>=336), BR finder over
+           right-sidebar bottom rows (peak decoder reads FIRST rows only);
+           per-second ticks in the bottom strip over the chroma bar (viz
+           only, decoder never reads it). Asymmetry locks orientation. */
+        struct { int x, y, s; } fd[4] = {
+            {336, 0, 16}, {358, 0, 16}, {380, 2, 12},
+            {p.res - 16, p.res - 16, 16}};
+        for (int fi = 0; fi < 4; ++fi) {
+            if (fi < 3 && p.res < 512) continue;
+            int s = fd[fi].s;
+            for (int dy = 0; dy < s; ++dy)
+                for (int dx = 0; dx < s; ++dx) {
+                    float mx = (float)dx * 7.0f / s, my = (float)dy * 7.0f / s;
+                    float md = mx < my ? mx : my;
+                    float md2 = 6.0f - mx < 6.0f - my ? 6.0f - mx : 6.0f - my;
+                    if (md2 < md) md = md2;
+                    int white = (md >= 1.0f && md < 2.0f) || (md >= 5.0f && md < 6.0f);
+                    uint16_t *q = rgb_out + ((size_t)(fd[fi].y + dy) * p.res + fd[fi].x + dx) * nch;
+                    q[0] = q[1] = q[2] = white ? (uint16_t)maxv : 0;
+                    if (nch == 4) q[3] = (uint16_t)maxv;
+                }
+        }
+        for (int tsec = 0; tsec * p.sample_rate < (int)n; ++tsec) {
+            int col = ZY_SIDE_W + (int)((double)tsec * p.sample_rate /
+                        (double)(n - 1) * (double)(feat_w - 1) + 0.5);
+            for (int dy = 0; dy < 6; ++dy)
+                for (int dx = 0; dx < 2; ++dx) {
+                    uint16_t *q = rgb_out + ((size_t)(p.res - 6 + dy) * p.res + col + dx) * nch;
+                    q[0] = q[1] = q[2] = 0;
+                    if (nch == 4) q[3] = (uint16_t)maxv;
+                }
+        }
+    }
+
+
     /* left sidebar: mean spectrum profile (v2: tinted per band for variety) */
     {
         float *prof = (float *)xmalloc(sizeof(float) * (size_t)bins);
