@@ -38,6 +38,11 @@ typedef struct {
     int n_fft;           /* 2048 */
     int legacy;          /* 1 = original row allocation + 80 dB clamp */
     int gl_iters;        /* decoder Griffin-Lim polish iterations (0 = off) */
+    int depth;           /* 8 or 16 bits per sample in the stored PNG */
+    int channels;        /* 3 (RGB) or 4 (RGBA; alpha = mag-residual in v2) */
+    int pred;            /* 1 = predictive-phase packing (residual phasor) */
+    int alpha_mode;      /* 1 = alpha carries magnitude quantization residual */
+    int gate_mode;       /* 0 = pure phasor G/B; 2 = magnitude-gated (black floor) */
 } ZephyrParams;
 
 /* defaults: 48 kHz, 4 s, res 1024, n_fft 2048, v2 */
@@ -52,11 +57,23 @@ int zephyr_encode(const ZephyrParams *p, const float *samples, size_t n,
  * Returns 0 on success. */
 int zephyr_decode(const ZephyrParams *p, const uint8_t *rgb, float *samples_out);
 
+/* Generalized codec: pixel buffer holds `channels` samples per pixel
+ * quantized at `depth` bits (values 0..255 or 0..65535). Legacy mode
+ * forces depth=8/channels=3/gate=0. Buffer size = res*res*channels uint16. */
+int zephyr_encode_gen(const ZephyrParams *p, const float *samples, size_t n,
+                      uint16_t *out);
+int zephyr_decode_gen(const ZephyrParams *p, const uint16_t *px, float *samples_out);
+size_t zephyr_tile_samples(const uint16_t *rgb, int w, int nch, float maxv);
+
 /* PNG (RGB8, color type 2): writer uses stored DEFLATE blocks (valid PNG,
  * no zlib dependency); reader implements full inflate (stored/fixed/
  * dynamic) so ordinary compressed PNGs also decode. */
 int zephyr_png_write(const char *path, const uint8_t *rgb, int w, int h);
 int zephyr_png_read(const char *path, uint8_t **rgb_out, int *w_out, int *h_out);
+/* Generalized PNG IO: uint16 samples at depth 8/16, nch 1/3/4. */
+int zephyr_png_write_gen(const char *path, const uint16_t *px, int w, int h, int nch, int depth);
+int zephyr_png_read_gen(const char *path, uint16_t **px_out, int *w_out, int *h_out,
+                        int *nch_out, int *depth_out);
 
 /* WAV IO: PCM16 and float32, multichannel. */
 int zephyr_wav_read(const char *path, float **ch_out, int *nch_out,

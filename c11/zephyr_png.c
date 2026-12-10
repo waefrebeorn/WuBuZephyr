@@ -71,10 +71,13 @@ static int png_chunk(Grow *g, const char type[4], const unsigned char *data, siz
     return grow_u32be(g, crc);
 }
 
-int zephyr_png_write(const char *path, const uint8_t *rgb, int w, int h)
+/* Generalized writer: samples are uint16 values quantized at `depth`
+ * (8 or 16), nch in {1,3,4} (gray/RGB/RGBA). Stored DEFLATE blocks. */
+int zephyr_png_write_gen(const char *path, const uint16_t *px, int w, int h, int nch, int depth)
 {
     Grow g; memset(&g, 0, sizeof g);
     static const unsigned char sig[8] = {137, 80, 78, 71, 13, 10, 26, 10};
+    int sbytes = (depth == 16) ? 2 : 1;
     if (grow_put(&g, sig, 8)) goto fail;
     {
         unsigned char ihdr[13];
@@ -82,60 +85,64 @@ int zephyr_png_write(const char *path, const uint8_t *rgb, int w, int h)
         ihdr[2] = (unsigned char)(w >> 8);  ihdr[3] = (unsigned char)w;
         ihdr[4] = (unsigned char)(h >> 24); ihdr[5] = (unsigned char)(h >> 16);
         ihdr[6] = (unsigned char)(h >> 8);  ihdr[7] = (unsigned char)h;
-        ihdr[8] = 8; ihdr[9] = 2; ihdr[10] = 0; ihdr[11] = 0; ihdr[12] = 0;
+        ihdr[8] = (unsigned char)depth;
+        ihdr[9] = (unsigned char)(nch == 1 ? 0 : nch == 3 ? 2 : 6);
+        ihdr[10] = 0; ihdr[11] = 0; ihdr[12] = 0;
         if (png_chunk(&g, "IHDR", ihdr, 13)) goto fail;
     }
     {
-        /* raw scanlines with filter byte 0, wrapped in stored DEFLATE */
-        size_t row = (size_t)w * 3 + 1;
-        size_t total = row * (size_t)h;
+        size_t rowbytes = (size_t)w * (size_t)nch * (size_t)sbytes;
+        size_t rowlen = rowbytes + 1;
         Grow z; memset(&z, 0, sizeof z);
         unsigned char zh[2] = {0x78, 0x01};
         if (grow_put(&z, zh, 2)) { free(z.buf); goto fail; }
-        size_t done = 0;
-        unsigned char *scan = (unsigned char *)malloc(row);
-        if (!scan) { free(z.buf); goto fail; }
-        uint32_t adler_a = 1, adler_b = 0;
-        while (done < total) {
-            size_t blk = total - done; if (blk > 65535) blk = 65535;
-            int last = (done + blk == total);
-            unsigned char hdr[5];
-            hdr[0] = last ? 1 : 0;
-            hdr[1] = (unsigned char)(blk & 0xFF);
-            hdr[2] = (unsigned char)((blk >> 8) & 0xFF);
-            hdr[3] = (unsigned char)(~blk & 0xFF);
-            hdr[4] = (unsigned char)((~blk >> 8) & 0xFF);
-            if (grow_put(&z, hdr, 5)) { free(scan); free(z.buf); goto fail; }
-            size_t put = 0;
-            while (put < blk) {
-                size_t r = done / row, off = done % row;
-                size_t nrow = row - off; if (nrow > blk - put) nrow = blk - put;
-                if (off == 0) scan[0] = 0;
-                memcpy(scan + (off == 0 ? 1 : off), rgb + (size_t)r * w * 3 + (off ? off - 1 : 0), nrow - (off == 0 ? 1 : 0));
-                /* adler over the literal bytes placed */
-                const unsigned char *p = scan + (off == 0 ? 1 : off);
-                size_t pn = nrow - (off == 0 ? 1 : 0);
-                for (size_t i = 0; i < pn; ++i) { adler_a = (adler_a + p[i]) % 65521u; adler_b = (adler_b + adler_a) % 65521u; }
-                if (off == 0) { adler_a = (adler_a + 0) % 65521u; adler_b = (adler_b + adler_a) % 65521u; }
-                if (grow_put(&z, off == 0 ? scan : scan + off, nrow)) { free(scan); free(z.buf); goto fail; }
-                put += nrow; done += nrow;
+        unsigned char *scan = (unsigned char *)malloc(rowlen);
+        unsigned char *blk = (unsigned char *)malloc(65535 + rowlen + 8);
+        if (!scan || !blk) { free(scan); free(blk); free(z.buf); goto fail; }
+        size_t blklen = 0;
+        uint32_t ad_a = 1, ad_b = 0;
+        int fail = 0;
+        for (int yy = 0; yy < h && !fail; ++yy) {
+            scan[0] = 0;
+            const uint16_t *src = px + (size_t)yy * (size_t)w * (size_t)nch;
+            if (sbytes == 2) {
+                for (size_t i = 0; i < (size_t)w * (size_t)nch; ++i) {
+                    scan[1 + 2 * i] = (unsigned char)(src[i] >> 8);
+                    scan[1 + 2 * i + 1] = (unsigned char)(src[i] & 0xFF);
+                }
+            } else {
+                for (size_t i = 0; i < (size_t)w * (size_t)nch; ++i)
+                    scan[1 + i] = (unsigned char)(src[i] & 0xFF);
+            }
+            for (size_t i = 0; i < rowlen; ++i) {
+                ad_a = (ad_a + scan[i]) % 65521u; ad_b = (ad_b + ad_a) % 65521u;
+                blk[blklen++] = scan[i];
+                if (blklen == 65535) {
+                    unsigned char hdr[5];
+                    hdr[0] = 0;
+                    hdr[1] = (unsigned char)(blklen & 0xFF);
+                    hdr[2] = (unsigned char)((blklen >> 8) & 0xFF);
+                    hdr[3] = (unsigned char)(~blklen & 0xFF);
+                    hdr[4] = (unsigned char)((~blklen >> 8) & 0xFF);
+                    if (grow_put(&z, hdr, 5) || grow_put(&z, blk, blklen)) { fail = 1; break; }
+                    blklen = 0;
+                }
             }
         }
-        free(scan);
-        /* NOTE: adler computed with filter bytes interleaved approximately when an
-           unused scan byte was copied; recompute correctly below is impossible
-           post-hoc, so decoders that verify Adler would complain. We therefore
-           recompute Adler exactly from the source image + zero filter bytes. */
-        (void)adler_a; (void)adler_b;
+        if (!fail) {
+            unsigned char hdr[5];
+            hdr[0] = 1;
+            hdr[1] = (unsigned char)(blklen & 0xFF);
+            hdr[2] = (unsigned char)((blklen >> 8) & 0xFF);
+            hdr[3] = (unsigned char)(~blklen & 0xFF);
+            hdr[4] = (unsigned char)((~blklen >> 8) & 0xFF);
+            if (grow_put(&z, hdr, 5) || grow_put(&z, blk, blklen)) fail = 1;
+        }
+        free(scan); free(blk);
+        if (fail) { free(z.buf); goto fail; }
         {
-            uint32_t a = 1, b = 0;
-            for (int yy = 0; yy < h; ++yy) {
-                a = (a + 0) % 65521u; b = (b + a) % 65521u;
-                const unsigned char *rp = rgb + (size_t)yy * w * 3;
-                for (size_t i = 0; i < (size_t)w * 3; ++i) { a = (a + rp[i]) % 65521u; b = (b + a) % 65521u; }
-            }
-            unsigned char ab[4] = {(unsigned char)(b >> 8), (unsigned char)b,
-                                   (unsigned char)(a >> 8), (unsigned char)a};
+            unsigned char ab[4] = {(unsigned char)(ad_b >> 8), (unsigned char)ad_b,
+                                   (unsigned char)(ad_a >> 8), (unsigned char)ad_a};
             if (grow_put(&z, ab, 4)) { free(z.buf); goto fail; }
         }
         if (png_chunk(&g, "IDAT", z.buf, z.len)) { free(z.buf); goto fail; }
@@ -153,6 +160,16 @@ int zephyr_png_write(const char *path, const uint8_t *rgb, int w, int h)
 fail:
     free(g.buf);
     return -1;
+}
+
+int zephyr_png_write(const char *path, const uint8_t *rgb, int w, int h)
+{
+    uint16_t *tmp = (uint16_t *)malloc((size_t)w * (size_t)h * 3 * sizeof(uint16_t));
+    if (!tmp) return -1;
+    for (size_t i = 0; i < (size_t)w * (size_t)h * 3; ++i) tmp[i] = rgb[i];
+    int rc = zephyr_png_write_gen(path, tmp, w, h, 3, 8);
+    free(tmp);
+    return rc;
 }
 
 /* ---------------- inflate ---------------- */
@@ -355,7 +372,8 @@ static int paeth(int a, int b, int c)
     return c;
 }
 
-int zephyr_png_read(const char *path, uint8_t **rgb_out, int *w_out, int *h_out)
+int zephyr_png_read_gen(const char *path, uint16_t **px_out, int *w_out, int *h_out,
+                        int *nch_out, int *depth_out)
 {
     FILE *f = fopen(path, "rb");
     if (!f) return -1;
@@ -388,26 +406,30 @@ int zephyr_png_read(const char *path, uint8_t **rgb_out, int *w_out, int *h_out)
         pos += 12 + clen;
     }
     free(raw);
-    if (w <= 0 || h <= 0 || bdepth != 8 || (ctype != 2 && ctype != 0)) { free(idat.buf); return -1; }
-    int bpp = (ctype == 2) ? 3 : 1;
+    if (w <= 0 || h <= 0 || (bdepth != 8 && bdepth != 16) ||
+        (ctype != 0 && ctype != 2 && ctype != 6)) { free(idat.buf); return -1; }
+    int nch = (ctype == 0) ? 1 : (ctype == 2) ? 3 : 4;
+    int sbytes = bdepth / 8;
+    int bpp = nch * sbytes;
     Grow pix; memset(&pix, 0, sizeof pix);
     if (inflate_data(idat.buf, idat.len, &pix)) { free(idat.buf); free(pix.buf); return -1; }
     free(idat.buf);
-    size_t stride = (size_t)w * bpp;
+    size_t stride = (size_t)w * (size_t)bpp;
     if (pix.len < (stride + 1) * (size_t)h) { free(pix.buf); return -1; }
-    uint8_t *rgb = (uint8_t *)malloc((size_t)w * h * 3);
-    if (!rgb) { free(pix.buf); return -1; }
+    uint16_t *px = (uint16_t *)malloc((size_t)w * (size_t)h * (size_t)nch * sizeof(uint16_t));
+    if (!px) { free(pix.buf); return -1; }
+    Grow rec; memset(&rec, 0, sizeof rec);
+    if (grow_put(&rec, pix.buf, pix.len)) { free(pix.buf); free(px); return -1; }
     for (int yy = 0; yy < h; ++yy) {
-        const unsigned char *row = pix.buf + (size_t)yy * (stride + 1);
+        unsigned char *row = rec.buf + (size_t)yy * (stride + 1);
         int filter = row[0];
-        const unsigned char *src = row + 1;
-        unsigned char *dst = rgb + (size_t)yy * w * 3;
-        unsigned char *prev = yy > 0 ? rgb + (size_t)(yy - 1) * w * 3 : NULL;
+        unsigned char *dst = row + 1;
+        const unsigned char *prev = yy > 0 ? rec.buf + (size_t)(yy - 1) * (stride + 1) + 1 : NULL;
         for (size_t x = 0; x < stride; ++x) {
             int a = x >= (size_t)bpp ? dst[x - bpp] : 0;
             int b = prev ? prev[x] : 0;
             int c = (prev && x >= (size_t)bpp) ? prev[x - bpp] : 0;
-            int v = src[x];
+            int v = dst[x];
             int recon;
             switch (filter) {
                 case 0: recon = v; break;
@@ -415,14 +437,42 @@ int zephyr_png_read(const char *path, uint8_t **rgb_out, int *w_out, int *h_out)
                 case 2: recon = v + b; break;
                 case 3: recon = v + (a + b) / 2; break;
                 case 4: recon = v + paeth(a, b, c); break;
-                default: free(rgb); free(pix.buf); return -1;
+                default: free(rec.buf); free(pix.buf); free(px); return -1;
             }
-            unsigned char byte = (unsigned char)(recon & 0xFF);
-            if (ctype == 2) dst[x] = byte;
-            else { dst[x * 3] = byte; dst[x * 3 + 1] = byte; dst[x * 3 + 2] = byte; }
+            dst[x] = (unsigned char)(recon & 0xFF);
         }
     }
     free(pix.buf);
+    for (int yy = 0; yy < h; ++yy) {
+        const unsigned char *row = rec.buf + (size_t)yy * (stride + 1) + 1;
+        uint16_t *dst = px + (size_t)yy * (size_t)w * (size_t)nch;
+        if (sbytes == 2) {
+            for (size_t i = 0; i < (size_t)w * (size_t)nch; ++i)
+                dst[i] = (uint16_t)((row[2 * i] << 8) | row[2 * i + 1]);
+        } else {
+            for (size_t i = 0; i < (size_t)w * (size_t)nch; ++i) dst[i] = row[i];
+        }
+    }
+    free(rec.buf);
+    *px_out = px; *w_out = w; *h_out = h; *nch_out = nch; *depth_out = bdepth;
+    return 0;
+}
+
+int zephyr_png_read(const char *path, uint8_t **rgb_out, int *w_out, int *h_out)
+{
+    uint16_t *px = NULL; int w, h, nch, depth;
+    if (zephyr_png_read_gen(path, &px, &w, &h, &nch, &depth)) return -1;
+    if (depth != 8 || nch == 4) { free(px); return -1; }
+    uint8_t *rgb = (uint8_t *)malloc((size_t)w * (size_t)h * 3);
+    if (!rgb) { free(px); return -1; }
+    if (nch == 3) {
+        for (size_t i = 0; i < (size_t)w * (size_t)h * 3; ++i) rgb[i] = (uint8_t)px[i];
+    } else {
+        for (size_t i = 0; i < (size_t)w * (size_t)h; ++i) {
+            rgb[3 * i] = rgb[3 * i + 1] = rgb[3 * i + 2] = (uint8_t)px[i];
+        }
+    }
+    free(px);
     *rgb_out = rgb; *w_out = w; *h_out = h;
     return 0;
 }

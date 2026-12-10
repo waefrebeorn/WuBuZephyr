@@ -177,3 +177,20 @@ replacement for ADM/BWF delivery masters.
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+## Pack modes (`--gate N` bitfield, all optional, SNR-neutral unless noted)
+
+| bit | value | name | effect |
+|---|---|---|---|
+| 1 | `--gate 1` | gamma | sqrt-balanced R (quiet-bin lift) |
+| 2 | `--gate 2` | gated phasor | black floor where quiet; divide-inverts |
+| 4 | `--gate 4` | basin-norm | per-basin normalization (DADASPEC-style), peaks in header |
+| 8 | `--gate 8` | freq-flip | bass at bottom (standard spectrogram) |
+| 16 | `--gate 16` | jpeg-safe | 8×8 block-averaged magnitude + GL phase rebuild |
+
+Recommended AI/vision config: `--gate 14 --res 1024`. Transport:
+`--gate 24`. Also: `--depth16` (16-bit PNG), `--alpha-resid`
+(alpha = magnitude residual), `--pred` (predictive phasor —
+measured dominated, research only), `--gl N` (Griffin-Lim decode
+iterations), `--dur 8` (8 s tiles). Full variety catalog:
+`docs/CATALOG.md`. Research: `docs/RESEARCH.md`.

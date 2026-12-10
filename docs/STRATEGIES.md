@@ -51,13 +51,65 @@ Mixed panels (adaptive res per segment: quiet = 256², loud = 1024²)
 are the next step — v2 tiles are self-describing, so mixed posters
 already decode tile-by-tile; only the packer policy remains.
 
-## SQAM bench
+## SQAM bench (full run, 16 signals x 4 configs)
 
-`bench.py` results (EBU SQAM: castanets, glockenspiel, harpsichord,
-quartet, violoncello, trumpet, female speech; synth stress suite;
-real music at 3 offsets) — appended after each full run:
+EBU SQAM references (castanets, glockenspiel, harpsichord, quartet,
+violoncello, trumpet, female speech), synthetic stress suite
+(chirp, impulses, pink, −40 dB floor, 18 kHz tone, harmonic stack),
+and real music at 3 offsets. 4 s excerpts, 48 kHz mono.
 
-<!-- BENCH_RESULTS -->
+| config | mean SNR | worst SNR | mean spec_conv |
+|---|---|---|---|
+| legacy512 (2025 algorithm) | 0.26 dB | −3.61 dB | 0.478 |
+| v2@512 | 10.30 dB | −1.53 dB | 0.374 |
+| v2@1024 | 15.01 dB | −1.97 dB | 0.213 |
+| v2+GL8@1024 | 14.98 dB | −0.90 dB | **0.124** |
+
+Per-basin SNR (v2@1024, real music): low/mid basins 16–28 dB;
+PRESENCE ~17 dB; BRILLIANCE (5–8 kHz) ~6–7 dB; AIR/AIRLO ~1–3 dB;
+HARMONICS (16–24 kHz) ~0–1 dB with HF energy −19 dB (GL8: −5 dB).
+The top basin is the fidelity frontier — most SQAM/music energy
+below 8 kHz is already strong; 16-bit depth and GL are the current
+levers there (see RESEARCH.md §2/§4).
+
+## Pack modes (gen codec, `--depth16 --rgba --alpha-resid --gate`)
+
+| mode | flags | effect | SNR delta (test) |
+|---|---|---|---|
+| direct phasor | (default) | G/B = sin/cos φ full contrast | baseline 22.66 dB |
+| depth16 | `--depth16` | 16-bit samples (64 bpp RGBA) | +0.07 dB stable; more on quiet/HF |
+| alpha-resid | `--alpha-resid` | alpha = mag quantization residual | ≈16-bit mag in RGBA8 |
+| gated | `--gate 2` | phasor × dB-gate, black floor | **neutral** (22.66), readable |
+| gamma+gated | `--gate 3` | sqrt-γ R + gated phasor | readability-first config |
+| predictive | `--pred` | residual phasor ρ | **dominated (−1 dB)** — resize mixes bin-relative residuals; kept for ~1:1-res research |
+
+Config-matrix numbers (bench_matrix.py: pack modes × SQAM/mp3):
+
+| signal | base512 | depth16 | gate3 | base1024 | pred+d16@1024 |
+|---|---|---|---|---|---|
+| mp3 (user test) @30s | 12.60 dB / 0.202 | 12.59 / 0.203 | 12.53 / 0.205 | **15.96 / 0.140** | −1.59 / 0.449 |
+| SQAM trumpet | 10.05 / 0.277 | 10.17 / 0.272 | 10.06 / 0.275 | **19.67 / 0.083** | −1.15 / 0.370 |
+| SQAM glockenspiel | −0.12 / 1.011 | −0.10 / 1.009 | −0.30 / 1.032 | **11.05 / 0.276** | −5.16 / 0.757 |
+| SQAM cello | 19.22 / 0.090 | 19.23 / 0.090 | 19.14 / 0.091 | **22.00 / 0.064** | −2.40 / 0.351 |
+
+SNR dB / spec_conv. rgba-resid and gate2 within ±0.06 dB of base
+everywhere; gate3+GL8@512 spec unchanged (GL earns at 1024, see
+SQAM table above). Verdicts: resolution is the fidelity lever
+(+3…+11 dB); every pack mode is fidelity-neutral except pred
+(dominated, −1…−5 dB); 8 s tiles @1024 work after the header-sized
+decode fix (glockenspiel 8 s: 5.71 dB @1024, corr 0.969).
+
+### Bitrate-compression survival (JPEG q95→q50, song excerpt)
+
+| pack | PNG SNR/spec | JPEG any-q SNR/spec |
+|---|---|---|
+| base phasor | 12.2 dB / 0.208 | 0.5 dB / 0.79 (destroyed) |
+| gate14 (basin+gated) | 12.1 dB | −5.3 dB (ungate amplifies smear) |
+| jpeg-safe `--gate 16` + GL64 | −3.6 dB / 0.749 | −4.0…−4.5 dB / 0.80–0.82 (**flat: survives**) |
+
+Block-averaged magnitude rides JPEG's 8×8 DCT grid; waveform SNR
+is meaningless for magnitude-only+GL (corr≈0 by design, phase is
+rebuilt) — spec_conv is the metric. See `docs/CATALOG.md`.
 
 ## Rules of thumb
 

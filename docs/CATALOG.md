@@ -1,0 +1,91 @@
+# WuBuZephyr CATALOG — storage varieties on one compressible canvas
+
+The modality in one page: **audio → image as overlapping, redundant
+storage types on a single canvas.** Many different kinds of audio
+storage, many different ways, overlapping and recovering each other
+through the image space. Designed to be visible to humans, visible
+to AI/vision models, robust to image bitrate compression, and cool
+to look at. Different designs + recovery methods per resolution,
+duration, and fidelity tier. This catalog is the teachable form:
+pick a row, know what survives and how it recovers.
+
+## Storage varieties (all live in one tile unless noted)
+
+| # | variety | where | carries | survives | recovery |
+|---|---|---|---|---|---|
+| 1 | log-magnitude R (140 dB) | feature R | spectral energy | resize, mild JPEG | direct |
+| 2 | gamma-balanced R (`--gate 1`) | feature R | quiet-bin detail lifted | resize | square inverse |
+| 3 | basin-normalized R (`--gate 4`) | feature R + header peaks | per-basin full-range structure (DADASPEC-style) | downscale, vision models | stored basin peaks invert |
+| 4 | direct phasor G/B | feature G,B | sin/cos phase per bin | lossless PNG only | atan2 |
+| 5 | magnitude-gated phasor (`--gate 2`) | feature G,B scaled | phase where energy is; black floor elsewhere | vision readability | divide by gate (SNR-neutral measured) |
+| 6 | predictive residual phasor (`--pred`) | feature G,B | phase deviation ρ | — | **dominated (−1…−5 dB): freq-resize mixes bin-relative residuals. Kept for ~1:1-res research** |
+| 7 | alpha-residual magnitude (`--alpha-resid`) | alpha ch | magnitude quantization residual | RGBA8 loaders | ≈16-bit mag in 8-bit file |
+| 8 | 16-bit samples (`--depth16`) | RGBA16 | 64 bit/px precision | PNG16 viewers | direct |
+| 9 | block-averaged magnitude (`--gate 16`) | feature, 8×8 constant | coarse magnitude | **JPEG/bitrate compression** | magnitude + GL phase rebuild |
+| 10 | chroma bar | bottom strip, 12 pitch classes × time | harmony/pitch redundancy | heavy downscale | decorative cross-check |
+| 11 | spectrum profile sidebar | left 16 px | mean spectrum shape | any crop of left edge | display + gain sanity |
+| 12 | peak sidebar | right 16 px | global peak gain | crops | absolute level restore |
+| 13 | header strip | top 16 px blocks | params, basin peaks, flags | — | self-describing decode |
+| 14 | time-sync ticks | chroma strip overlay | 16 ticks, height = index | resize/crop/JPEG | position + crop recovery |
+| 15 | freq-flip orientation (`--gate 8`) | whole feature area | bass at bottom (standard spectrogram) | vision-model priors | pure permutation, SNR-identical |
+| 16 | GL polish (decode `--gl N`) | decoder | phase consistency | stored-phase damage | Griffin-Lim iterations |
+
+## Quaternion family (designed, WuBuMath lineage)
+
+`wubu_quat_codec.h` / `wubu_quaternion_ops.h` lineage. B-format
+ambisonics WXYZ is literally a quaternion (W scalar, XYZ vector):
+per TF bin the bed's directional content is one quaternion.
+
+- **Q1 — quaternion bed tile (Atmos):** one RGBA16 tile carries the
+  WXYZ quaternion field per bin (components = channel values;
+  direction visible as RGB hue, W as alpha). Replaces 4 mono tiles
+  with 1 tile; objects stay scalar tiles. Recovery: components are
+  the channels; quaternion norm = bin energy (redundancy check).
+- **Q2 — stereo quaternion phasor:** interchannel phase Δφ encoded
+  as quaternion rotation q = cos(Δφ/2) + sin(Δφ/2)·n̂ with n̂ from
+  magnitude-weighted axis; visual hue = rotation axis. Common phase
+  stays in G/B. Recovery: un-rotate.
+- **Q3 — quaternion color games:** hue/saturation/value assigned by
+  quaternion vector direction on the S² color sphere — contrasting
+  colors per direction, differing contrast per basin. Human-visible
+  structure + machine-parseable geometry.
+- Rule: quaternion modes are storage *varieties*, not replacements —
+  they overlap rows 1–16 and recover each other (norm checks,
+  per-channel tiles as fallback).
+
+## Resolution tiers × recovery
+
+| tier | size | design | primary recovery |
+|---|---|---|---|
+| thumbnail | 300×60 strip (DADASPEC-style) | whole-song overview, mirrored stereo | structure reading only |
+| tile | 512² / 4 s | full pack (rows 1–16) | phasor + magnitude |
+| fidelity tile | 1024² / 4 s | + GL8 | spec_conv ≈0.12 |
+| poster wall | 2048–5120² GAAD golden order | many tiles, sync ticks | per-tile decode, crop-resilient |
+| wide strip | 1 tile-row × N wide | whole song on time axis | dadaspec-like reading at scale |
+| Atmos atlas | 3-col grid + header + JSON | bed tiles + object tiles | per-channel stack (+Q1 roadmap) |
+
+## Situational picks
+
+- **Archival fidelity:** `--res 1024 --depth16 --gl 8` decode.
+- **AI/vision feed:** `--gate 14` (flip + basin-norm + gated phasor)
+  at 512/1024 — readable bands, black floor, standard orientation.
+- **Social/JPEG transport:** `--gate 16` (+flip = 24) — block-averaged
+  magnitude survives JPEG flat; GL rebuilds phase (spec ≈0.8).
+- **Lecture/poster:** GAAD poster + sync ticks, chroma strip visible.
+- **Atmos 7.1:** atlas now; quaternion bed tile (Q1) next.
+- **Maximum duration:** 8 s tiles @1024 (header-sized decode),
+  poster chains for arbitrary length.
+
+## Measured anchors
+
+- Pack modes (gate/rgba/depth16/basin/flip): SNR-neutral vs base
+  (±0.1 dB matrix; flip exactly neutral — pure permutation).
+- Predictive phasor: dominated everywhere (−1.2…−5.2 dB).
+- Resolution is the fidelity lever: 512→1024 = +3…+11 dB by signal.
+- JPEG: direct phasor dies at any quality (base spec 0.21→0.79);
+  gated phasor worse (ungate amplifies smear); block-averaged
+  magnitude + GL survives flat (spec 0.73@q90 → 0.82@q50) at coarse
+  absolute fidelity — transport tier, not archival.
+- Vision check: DADASPEC render of the test song reads as clear
+  sections; flipped Zephyr tile reads conventionally (dark treble
+  top, hot bass bottom); unflipped/gamma tiles wash pink.

@@ -153,26 +153,32 @@ static int do_encode_mono(const char *in_wav, const char *out_png, ZephyrParams 
     if (zephyr_wav_read(in_wav, &ch, &nch, &sr, &frames)) { fprintf(stderr, "cannot read %s\n", in_wav); return 1; }
     p->sample_rate = sr;
     if (nch > 1) fprintf(stderr, "warning: mono encode uses channel 0 only (use atmos-encode for %dch)\n", nch);
-    uint8_t *rgb = (uint8_t *)malloc((size_t)p->res * p->res * 3);
-    int rc = zephyr_encode(p, ch, frames, rgb);
+    int nch_out = p->channels >= 4 ? 4 : 3;
+    uint16_t *rgb = (uint16_t *)malloc(sizeof(uint16_t) * (size_t)p->res * p->res * (size_t)nch_out);
+    int rc = zephyr_encode_gen(p, ch, frames, rgb);
     free(ch);
     if (rc) { free(rgb); return 1; }
-    rc = zephyr_png_write(out_png, rgb, p->res, p->res);
+    rc = zephyr_png_write_gen(out_png, rgb, p->res, p->res, nch_out, p->depth == 16 ? 16 : 8);
     free(rgb);
     if (rc) { fprintf(stderr, "cannot write %s\n", out_png); return 1; }
-    printf("encoded %s -> %s (%dx%d%s)\n", in_wav, out_png, p->res, p->res, p->legacy ? " legacy" : " v2");
+    printf("encoded %s -> %s (%dx%d%s depth%d ch%d)\n", in_wav, out_png, p->res, p->res, p->legacy ? " legacy" : " v2", p->depth, nch_out);
     return 0;
 }
 
 static int do_decode_mono(const char *in_png, const char *out_wav, ZephyrParams *p)
 {
-    uint8_t *rgb; int w, h;
-    if (zephyr_png_read(in_png, &rgb, &w, &h)) { fprintf(stderr, "cannot read %s\n", in_png); return 1; }
-    p->res = w; /* header (v2) refines the rest inside zephyr_decode */
-    size_t frames = (size_t)p->sample_rate * (size_t)p->duration_secs;
+    uint16_t *rgb; int w, h, png_nch, png_depth;
+    if (zephyr_png_read_gen(in_png, &rgb, &w, &h, &png_nch, &png_depth)) { fprintf(stderr, "cannot read %s\n", in_png); return 1; }
+    p->res = w; p->depth = png_depth; p->channels = png_nch;
+    /* header (v2/v3) refines the rest inside zephyr_decode_gen; size the
+       output buffer from the TILE header, not CLI defaults (an 8 s tile
+       decoded into a 4 s buffer was a heap overflow). */
+    float maxv = png_depth == 16 ? 65535.0f : 255.0f;
+    size_t frames = zephyr_tile_samples(rgb, w, png_nch, maxv);
+    if (!frames) frames = (size_t)p->sample_rate * (size_t)p->duration_secs;
     float *y = (float *)malloc(sizeof(float) * frames);
     if (!y) { free(rgb); return 1; }
-    int rc = zephyr_decode(p, rgb, y);
+    int rc = zephyr_decode_gen(p, rgb, y);
     free(rgb);
     if (rc) { free(y); return 1; }
     rc = zephyr_wav_write(out_wav, y, 1, p->sample_rate, frames, 1);
@@ -193,31 +199,34 @@ static int do_atmos_encode(const char *in_wav, const char *out_png, ZephyrParams
     p->sample_rate = sr;
     int rows = (nch + ZY_GRID_COLS - 1) / ZY_GRID_COLS;
     int aw = ZY_GRID_COLS * p->res, ah = rows * p->res + ZY_CURR_H;
-    uint8_t *atlas = (uint8_t *)calloc((size_t)aw * ah * 3, 1);
-    uint8_t *tile = (uint8_t *)malloc((size_t)p->res * p->res * 3);
+    int nch_out = p->channels >= 4 ? 4 : 3;
+    float maxv = (p->depth == 16) ? 65535.0f : 255.0f;
+    uint16_t *atlas = (uint16_t *)calloc((size_t)aw * ah * (size_t)nch_out, sizeof(uint16_t));
+    uint16_t *tile = (uint16_t *)malloc(sizeof(uint16_t) * (size_t)p->res * p->res * (size_t)nch_out);
     if (!atlas || !tile) { free(ch); free(atlas); free(tile); return 1; }
     float *peaks = (float *)calloc((size_t)nch, sizeof(float));
     for (int c = 0; c < nch; ++c) {
         float pk = 0.0f;
         for (size_t i = 0; i < frames; ++i) { float a = fabsf(ch[(size_t)c * frames + i]); if (a > pk) pk = a; }
         peaks[c] = pk;
-        if (zephyr_encode(p, ch + (size_t)c * frames, frames, tile)) { free(ch); free(atlas); free(tile); free(peaks); return 1; }
+        if (zephyr_encode_gen(p, ch + (size_t)c * frames, frames, tile)) { free(ch); free(atlas); free(tile); free(peaks); return 1; }
         int r = c / ZY_GRID_COLS, cc = c % ZY_GRID_COLS;
         for (int yy = 0; yy < p->res; ++yy)
-            memcpy(atlas + ((size_t)(ZY_CURR_H + r * p->res + yy) * aw + cc * p->res) * 3,
-                   tile + (size_t)yy * p->res * 3, (size_t)p->res * 3);
+            memcpy(atlas + ((size_t)(ZY_CURR_H + r * p->res + yy) * aw + cc * p->res) * (size_t)nch_out,
+                   tile + (size_t)yy * p->res * (size_t)nch_out,
+                   sizeof(uint16_t) * (size_t)p->res * (size_t)nch_out);
         /* per-channel header block (same spec as zephyr_atmos.py) */
         int kind = c < ZY_BED71 ? 0 : 1;
         for (int yy = 0; yy < ZY_CURR_H; ++yy)
             for (int xx = 0; xx < 16; ++xx) {
-                uint8_t *px = atlas + ((size_t)yy * aw + c * 16 + xx) * 3;
-                px[0] = (uint8_t)c;
-                px[1] = (uint8_t)(pk < 1.0f ? pk * 255.0f : 255.0f);
-                px[2] = (uint8_t)(kind * 255);
+                uint16_t *px = atlas + ((size_t)yy * aw + c * 16 + xx) * (size_t)nch_out;
+                px[0] = (uint16_t)(c * (maxv / 255.0f) + 0.5f);
+                px[1] = (uint16_t)(pk < 1.0f ? pk * maxv : maxv);
+                px[2] = (uint16_t)(kind * maxv);
             }
     }
     free(ch); free(tile);
-    int rc = zephyr_png_write(out_png, atlas, aw, ah);
+    int rc = zephyr_png_write_gen(out_png, atlas, aw, ah, nch_out, p->depth == 16 ? 16 : 8);
     free(atlas);
     if (rc) { free(peaks); return 1; }
     /* sidecar JSON (same keys as the Python extension) */
@@ -228,8 +237,8 @@ static int do_atmos_encode(const char *in_wav, const char *out_png, ZephyrParams
         if (dot) strcpy(dot, ".json"); else strcat(jpath, ".json");
         FILE *jf = fopen(jpath, "w");
         if (jf) {
-            fprintf(jf, "{\n  \"codec\": \"Zephyr-HD Atmos extension (C11)\",\n  \"sample_rate\": %d,\n  \"duration_secs_requested\": %d,\n  \"tile_res\": %d,\n  \"grid_cols\": %d,\n  \"header_height\": %d,\n  \"channels\": [\n",
-                    sr, p->duration_secs, p->res, ZY_GRID_COLS, ZY_CURR_H);
+            fprintf(jf, "{\n  \"codec\": \"Zephyr-HD Atmos extension (C11)\",\n  \"sample_rate\": %d,\n  \"duration_secs_requested\": %d,\n  \"tile_res\": %d,\n  \"grid_cols\": %d,\n  \"header_height\": %d,\n  \"depth\": %d,\n  \"png_channels\": %d,\n  \"pred\": %d,\n  \"gate_mode\": %d,\n  \"alpha_mode\": %d,\n  \"channels\": [\n",
+                    sr, p->duration_secs, p->res, ZY_GRID_COLS, ZY_CURR_H, p->depth, nch_out, p->pred, p->gate_mode, p->alpha_mode);
             for (int c = 0; c < nch; ++c) {
                 const char *nm = c < ZY_BED71 ? bed71_names[c] : "Obj";
                 if (c < ZY_BED71)
@@ -283,20 +292,21 @@ static int do_atmos_decode(const char *in_png, const char *out_wav, ZephyrParams
         fprintf(stderr, "sidecar JSON required beside %s\n", in_png);
         return 1;
     }
-    uint8_t *atlas; int aw, ah;
-    if (zephyr_png_read(in_png, &atlas, &aw, &ah)) { fprintf(stderr, "cannot read %s\n", in_png); return 1; }
+    uint16_t *atlas; int aw, ah, png_nch, png_depth;
+    if (zephyr_png_read_gen(in_png, &atlas, &aw, &ah, &png_nch, &png_depth)) { fprintf(stderr, "cannot read %s\n", in_png); return 1; }
     p->res = res; p->sample_rate = sr; p->duration_secs = dur;
+    p->depth = png_depth; p->channels = png_nch;
     size_t frames = (size_t)sr * (size_t)dur;
     float *ch = (float *)malloc(sizeof(float) * (size_t)nch * frames);
-    uint8_t *tile = (uint8_t *)malloc((size_t)res * res * 3);
+    uint16_t *tile = (uint16_t *)malloc(sizeof(uint16_t) * (size_t)res * res * (size_t)png_nch);
     if (!ch || !tile) { free(atlas); free(ch); free(tile); return 1; }
     for (int c = 0; c < nch; ++c) {
         int r = c / ZY_GRID_COLS, cc = c % ZY_GRID_COLS;
         for (int yy = 0; yy < res; ++yy)
-            memcpy(tile + (size_t)yy * res * 3,
-                   atlas + ((size_t)(ZY_CURR_H + r * res + yy) * aw + cc * res) * 3,
-                   (size_t)res * 3);
-        if (zephyr_decode(p, tile, ch + (size_t)c * frames)) { free(atlas); free(ch); free(tile); return 1; }
+            memcpy(tile + (size_t)yy * res * (size_t)png_nch,
+                   atlas + ((size_t)(ZY_CURR_H + r * res + yy) * aw + cc * res) * (size_t)png_nch,
+                   sizeof(uint16_t) * (size_t)res * (size_t)png_nch);
+        if (zephyr_decode_gen(p, tile, ch + (size_t)c * frames)) { free(atlas); free(ch); free(tile); return 1; }
     }
     free(atlas); free(tile);
     int rc = zephyr_wav_write(out_wav, ch, nch, sr, frames, 1);
@@ -381,6 +391,34 @@ static int do_test(void)
             } else { printf("png read FAILED\n"); fails++; }
         }
         free(rgb);
+    }
+    {
+        struct { const char *label; int depth, channels, pred, alpha, gate; } gc[9] = {
+            {"v2 depth16 @512", 16, 3, 0, 0, 0},
+            {"v2 rgba+resid @512", 8, 4, 0, 1, 0},
+            {"v2 pred+16 @512", 16, 3, 1, 0, 0},
+            {"v2 gate2 @512", 8, 3, 0, 0, 2},
+            {"v2 gate3+pred+16 @512", 16, 3, 1, 0, 3},
+            {"v2 basin+gate @512", 8, 3, 0, 0, 6},
+            {"v2 basin only @512", 8, 3, 0, 0, 4},
+            {"v2 flip+basin+gate", 8, 3, 0, 0, 14},
+            {"v2 flip only @512", 8, 3, 0, 0, 8},
+        };
+        for (int ci = 0; ci < 9; ++ci) {
+            ZephyrParams p; zephyr_default_params(&p);
+            p.res = 512; p.depth = gc[ci].depth; p.channels = gc[ci].channels;
+            p.pred = gc[ci].pred; p.alpha_mode = gc[ci].alpha; p.gate_mode = gc[ci].gate;
+            uint16_t *px = (uint16_t *)malloc(sizeof(uint16_t) * (size_t)p.res * p.res * (size_t)p.channels);
+            int rc1 = px ? zephyr_encode_gen(&p, y, n, px) : -1;
+            int rc2 = rc1 ? -1 : zephyr_decode_gen(&p, px, est);
+            double s = (rc1 || rc2) ? -999.0 : snr_db(y, est, n);
+            printf("%-24s SNR %8.2f dB\n", gc[ci].label, s);
+            /* pred cases (ci 2,4) informational: predictive-phase packing is
+               dominated -- freq-axis resize mixes bin-relative residuals
+               (measured ~-1 dB); direct phasor retained. See STRATEGIES.md. */
+            if (ci != 2 && ci != 4 && (rc1 || rc2 || s < 8.0)) fails++;
+            free(px);
+        }
     }
     free(y); free(est);
     printf("test %s\n", fails ? "FAIL" : "PASS");
@@ -472,20 +510,29 @@ static int do_poster_encode(const char *in_wav, const char *out_png, ZephyrParam
     if (nseg < want_segs)
         fprintf(stderr, "warning: poster capacity %d segments (%ds), input has %d -- truncating\n",
                 cap_segs, cap_segs * p->duration_secs, want_segs);
-    uint8_t *canvas = (uint8_t *)calloc((size_t)poster * poster * 3, 1);
-    uint8_t *tile = (uint8_t *)malloc((size_t)T * T * 3);
+    int nch_out = p->channels >= 4 ? 4 : 3;
+    uint16_t *canvas = (uint16_t *)calloc((size_t)poster * poster * (size_t)nch_out, sizeof(uint16_t));
+    uint16_t *tile = (uint16_t *)malloc(sizeof(uint16_t) * (size_t)T * T * (size_t)nch_out);
     if (!canvas || !tile) { free(ch); free(pos); free(canvas); free(tile); return 1; }
+    float *segbuf = (float *)calloc(seg_frames, sizeof(float));
+    if (!segbuf) { free(ch); free(pos); free(canvas); free(tile); return 1; }
     for (int s = 0; s < nseg; ++s)
         for (int c = 0; c < nch; ++c) {
             int idx = s * nch + c;
-            if (zephyr_encode(p, ch + (size_t)c * frames + (size_t)s * seg_frames,
-                              seg_frames, tile)) { free(ch); free(pos); free(canvas); free(tile); return 1; }
+            size_t off = (size_t)s * seg_frames;
+            size_t avail = off < frames ? frames - off : 0;
+            if (avail > seg_frames) avail = seg_frames;
+            memset(segbuf, 0, seg_frames * sizeof(float));
+            memcpy(segbuf, ch + (size_t)c * frames + off, avail * sizeof(float));
+            if (zephyr_encode_gen(p, segbuf, seg_frames, tile)) { free(segbuf); free(ch); free(pos); free(canvas); free(tile); return 1; }
             int x = pos[2 * idx], y = pos[2 * idx + 1];
             for (int yy = 0; yy < T; ++yy)
-                memcpy(canvas + ((size_t)(y + yy) * poster + x) * 3, tile + (size_t)yy * T * 3, (size_t)T * 3);
+                memcpy(canvas + ((size_t)(y + yy) * poster + x) * (size_t)nch_out,
+                       tile + (size_t)yy * T * (size_t)nch_out,
+                       sizeof(uint16_t) * (size_t)T * (size_t)nch_out);
         }
-    free(ch); free(pos); free(tile);
-    int rc = zephyr_png_write(out_png, canvas, poster, poster);
+    free(segbuf); free(ch); free(pos); free(tile);
+    int rc = zephyr_png_write_gen(out_png, canvas, poster, poster, nch_out, p->depth == 16 ? 16 : 8);
     free(canvas);
     if (rc) { fprintf(stderr, "cannot write %s\n", out_png); return 1; }
     {
@@ -495,12 +542,12 @@ static int do_poster_encode(const char *in_wav, const char *out_png, ZephyrParam
         if (dot) strcpy(dot, ".json"); else strcat(jpath, ".json");
         FILE *jf = fopen(jpath, "w");
         if (jf) {
-            fprintf(jf, "{\n  \"codec\": \"Zephyr-HD GAAD poster (C11)\",\n  \"layout\": \"gaad-golden-division v1\",\n"
+            fprintf(jf, "{\n  \"codec\": \"Zephyr-HD GAAD poster (C11)\",\n  \"layout\": \"gaad-golden-order grid v1.1\",\n"
                         "  \"poster\": [%d, %d],\n  \"tile_res\": %d,\n  \"seg_secs\": %d,\n"
                         "  \"duration_secs_requested\": %d,\n  \"sample_rate\": %d,\n  \"channels\": %d,\n"
-                        "  \"segments\": %d,\n  \"duration_secs\": %d\n}\n",
+                        "  \"segments\": %d,\n  \"duration_secs\": %d,\n  \"png_depth\": %d,\n  \"png_channels\": %d,\n  \"pred\": %d,\n  \"gate_mode\": %d,\n  \"alpha_mode\": %d\n}\n",
                     poster, poster, T, p->duration_secs, p->duration_secs, sr, nch, nseg,
-                    nseg * p->duration_secs);
+                    nseg * p->duration_secs, p->depth, nch_out, p->pred, p->gate_mode, p->alpha_mode);
             fclose(jf);
         }
     }
@@ -537,23 +584,33 @@ static int do_poster_decode(const char *in_png, const char *out_wav, ZephyrParam
     int dur = poster_sidecar_val(txt, "\"duration_secs_requested\"");
     free(txt);
     if (T < 16 || nseg < 1 || nch < 1 || sr < 1 || dur < 1) { fprintf(stderr, "bad sidecar\n"); return 1; }
-    uint8_t *canvas; int W, H;
-    if (zephyr_png_read(in_png, &canvas, &W, &H)) { fprintf(stderr, "cannot read %s\n", in_png); return 1; }
+    uint16_t *canvas; int W, H, png_nch, png_depth;
+    if (zephyr_png_read_gen(in_png, &canvas, &W, &H, &png_nch, &png_depth)) { fprintf(stderr, "cannot read %s\n", in_png); return 1; }
+    p->depth = png_depth; p->channels = png_nch;
     int *pos = NULL;
     int slots = gaad_tile_positions(W, H, T, &pos);
     if (slots < nseg * nch) { free(canvas); free(pos); fprintf(stderr, "poster too small for sidecar\n"); return 1; }
     p->res = T; p->sample_rate = sr; p->duration_secs = dur;
+    /* tile headers carry the true segment duration; trust them over the
+       sidecar/CLI default when sizing decode buffers. */
+    {
+        float maxv0 = png_depth == 16 ? 65535.0f : 255.0f;
+        size_t ts = zephyr_tile_samples(canvas, W, png_nch, maxv0);
+        if (ts) { dur = (int)(ts / (size_t)sr); p->duration_secs = dur; }
+    }
     size_t seg_frames = (size_t)sr * (size_t)dur;
     float *ch = (float *)malloc(sizeof(float) * (size_t)nch * seg_frames * (size_t)nseg);
-    uint8_t *tile = (uint8_t *)malloc((size_t)T * T * 3);
+    uint16_t *tile = (uint16_t *)malloc(sizeof(uint16_t) * (size_t)T * T * (size_t)png_nch);
     if (!ch || !tile) { free(canvas); free(pos); free(ch); free(tile); return 1; }
     for (int s = 0; s < nseg; ++s)
         for (int c = 0; c < nch; ++c) {
             int idx = s * nch + c;
             int x = pos[2 * idx], y = pos[2 * idx + 1];
             for (int yy = 0; yy < T; ++yy)
-                memcpy(tile + (size_t)yy * T * 3, canvas + ((size_t)(y + yy) * W + x) * 3, (size_t)T * 3);
-            if (zephyr_decode(p, tile, ch + ((size_t)c * nseg + s) * seg_frames)) {
+                memcpy(tile + (size_t)yy * T * (size_t)png_nch,
+                       canvas + ((size_t)(y + yy) * W + x) * (size_t)png_nch,
+                       sizeof(uint16_t) * (size_t)T * (size_t)png_nch);
+            if (zephyr_decode_gen(p, tile, ch + ((size_t)c * nseg + s) * seg_frames)) {
                 free(canvas); free(pos); free(ch); free(tile); return 1;
             }
         }
@@ -578,7 +635,7 @@ int main(int argc, char **argv)
     if (argc < 2) {
         fprintf(stderr,
             "usage: zephyr encode|decode|atmos-encode|atmos-decode|test ...\n"
-            "  encode in.wav out.png [--res N] [--legacy] [--gl N]\n"
+            "  encode in.wav out.png [--res N] [--legacy] [--gl N] [--depth16] [--rgba] [--alpha-resid] [--pred] [--gate N]\n"
             "  decode in.png out.wav [--legacy] [--gl N]\n"
             "  atmos-encode in.wav out.png [--res N] [--legacy]\n"
             "  atmos-decode in.png out.wav\n"
@@ -597,6 +654,11 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--gl") && i + 1 < argc) p.gl_iters = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--dur") && i + 1 < argc) p.duration_secs = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--poster") && i + 1 < argc) poster_px = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--depth16")) p.depth = 16;
+        else if (!strcmp(argv[i], "--rgba")) p.channels = 4;
+        else if (!strcmp(argv[i], "--alpha-resid")) { p.alpha_mode = 1; p.channels = 4; }
+        else if (!strcmp(argv[i], "--pred")) p.pred = 1;
+        else if (!strcmp(argv[i], "--gate") && i + 1 < argc) p.gate_mode = atoi(argv[++i]);
         else if (!in) in = argv[i];
         else if (!out) out = argv[i];
     }

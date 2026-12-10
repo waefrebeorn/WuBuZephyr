@@ -60,6 +60,15 @@ static void fft_run(float *re, float *im, int n, int inverse)
     }
 }
 
+static float zy_wrap_pi(float a)
+{
+    const float PI = 3.14159265358979f;
+    a = fmodf(a + PI, 2.0f * PI);
+    if (a < 0.0f) a += 2.0f * PI;
+    return a - PI;
+}
+
+
 /* ---------------- separable resize (area down / bilinear up) ----------------
  * src: rows_src x cols_src floats (row-major). dst: rows_dst x cols_dst.
  * Downscale uses exact area averaging (matches skimage resize anti_aliasing
@@ -293,6 +302,25 @@ static void gl_polish(Spec *sp, int n_fft, int hop, size_t len, int iters, int u
     size_t cap = len + (size_t)n_fft;
     float *y = (float *)xmalloc(sizeof(float) * cap);
     if (!y) return;
+    {   /* if stored phase is (near-)zero everywhere, seed pseudo-random phase:
+           GL from exact-zero phase never leaves the impulse-train manifold. */
+        double pz = 0.0; size_t nn = (size_t)sp->bins * (size_t)sp->frames;
+        for (size_t i = 0; i < nn; ++i) pz += fabsf(sp->sinp[i]) + fabsf(sp->cosp[i]);
+        if (pz < 1e-6 * (double)(nn ? nn : 1)) {
+            uint32_t s = 2463534242u;
+            for (int b = 0; b < sp->bins; ++b)
+                for (int f = 0; f < sp->frames; ++f) {
+                    s ^= s << 13; s ^= s >> 17; s ^= s << 5;
+                    float ph = (float)(s % 628318u) / 100000.0f;
+                    size_t o = (size_t)b * sp->frames + f;
+                    sp->sinp[o] = sinf(ph) * 0.0f + sinf(ph); sp->cosp[o] = cosf(ph);
+                }
+        }
+    }
+    /* seed: one ISTFT from the initial phase, then project magnitude back.
+       With zero stored phase this yields a consistent-magnitude starting
+       waveform (all-zero phase ISTFTs to an impulse train whose STFT
+       magnitude is smeared -- GL cannot recover from that alone). */
     for (int it = 0; it < iters; ++it) {
         if (use_map) { if (istft_run_map(sp, n_fft, len, y)) break; }
         else if (istft_run(sp, n_fft, hop, cap, y)) break;
@@ -301,11 +329,12 @@ static void gl_polish(Spec *sp, int n_fft, int hop, size_t len, int iters, int u
         else if (stft_run(y, cap, n_fft, hop, &ns)) break;
         int nf = ns.frames < sp->frames ? ns.frames : sp->frames;
         for (int i = 0; i < sp->bins * nf; ++i) {
-            /* keep the (possibly damaged) magnitude model, take consistent phase direction:
-               blend stored sin/cos with the consistent frame's is done by re-projecting below */
+            /* project consistent phase onto the model magnitude (classic GL):
+               direction from the re-analysed frame, magnitude stays model's */
             float p = atan2f(ns.sinp[i], ns.cosp[i]);
             sp->sinp[i] = sinf(p); sp->cosp[i] = cosf(p);
         }
+        (void)0;
         spec_free(&ns);
     }
     free(y);
@@ -357,6 +386,10 @@ static void band_span(const ZephyrParams *p, int nb_used, int zone_h, int bins,
             if (yy1 < yy0 + 2) yy1 = yy0 + 2;
             if (yy1 > zone_h) yy1 = zone_h;
             if (yy0 > zone_h - 1) yy0 = zone_h - 1;
+            if (p->gate_mode & 8) { /* freq-flip: bass at BOTTOM (spectrogram convention) */
+                int t0 = zone_h - yy1, t1 = zone_h - yy0;
+                yy0 = t0; yy1 = t1;
+            }
         }
         if (j == k) { *y0 = yy0; *y1 = yy1; *b0 = bin_lo; *b1 = bin_hi; }
         bin_lo = bin_hi;
@@ -397,44 +430,76 @@ static void hsv2rgb(float h, float s, float v, float *r, float *g, float *b)
 /* v2 header strip: self-describing params. 16px blocks across the top.
  * byte values: [0]='Z' [1]='H' [2]=version [3]=res/16 lo [4]=res/16 hi
  * [5]=sr/1000 [6]=n_fft/256 [7]=duration [8]=bands [9]=flags(legacy|gl<<4) */
-static void header_write(uint8_t *rgb, int w, const ZephyrParams *p, int nbands)
+static void header_write(uint16_t *rgb, int w, int nch, float maxv, const ZephyrParams *p, int nbands,
+                         const float *basin_peaks_db)
 {
-    uint8_t vals[10];
-    vals[0] = 'Z'; vals[1] = 'H'; vals[2] = 2;
-    vals[3] = (uint8_t)((p->res / 16) & 0xFF);
-    vals[4] = (uint8_t)(((p->res / 16) >> 8) & 0xFF);
-    vals[5] = (uint8_t)(p->sample_rate / 1000);
-    vals[6] = (uint8_t)(p->n_fft / 256);
-    vals[7] = (uint8_t)p->duration_secs;
-    vals[8] = (uint8_t)nbands;
-    vals[9] = (uint8_t)((p->legacy ? 1 : 0) | ((p->gl_iters > 15 ? 15 : p->gl_iters) << 4));
-    for (int blk = 0; blk < 10; ++blk)
+    int v3 = (p->depth == 16 || p->channels >= 4 || p->pred || p->alpha_mode || p->gate_mode);
+    int basin = (p->gate_mode & 4) && basin_peaks_db;
+    int nb2 = v3 ? (basin ? 11 + nbands : 11) : 10;
+    uint16_t vals[27];
+    float sc = maxv / 255.0f;
+    vals[0] = (uint16_t)('Z' * sc + 0.5f); vals[1] = (uint16_t)('H' * sc + 0.5f);
+    vals[2] = (uint16_t)((v3 ? 3 : 2) * sc + 0.5f);
+    vals[3] = (uint16_t)(((p->res / 16) & 0xFF) * sc + 0.5f);
+    vals[4] = (uint16_t)((((p->res / 16) >> 8) & 0xFF) * sc + 0.5f);
+    vals[5] = (uint16_t)((p->sample_rate / 1000) * sc + 0.5f);
+    vals[6] = (uint16_t)((p->n_fft / 256) * sc + 0.5f);
+    vals[7] = (uint16_t)(p->duration_secs * sc + 0.5f);
+    vals[8] = (uint16_t)(nbands * sc + 0.5f);
+    vals[9] = (uint16_t)(((p->legacy ? 1 : 0) | ((p->gate_mode & 16) ? 2 : 0) | ((p->gl_iters > 15 ? 15 : p->gl_iters) << 4)) * sc + 0.5f);
+    vals[10] = (uint16_t)(((p->depth == 16 ? 1 : 0) | (p->pred ? 2 : 0) |
+                           ((p->alpha_mode & 1) ? 4 : 0) | (p->channels >= 4 ? 8 : 0) |
+                           ((p->gate_mode & 1) ? 16 : 0) | ((p->gate_mode & 2) ? 32 : 0) |
+                           ((p->gate_mode & 4) ? 64 : 0) | ((p->gate_mode & 8) ? 128 : 0)) * sc + 0.5f);
+    if (basin)
+        for (int k = 0; k < nbands; ++k) {
+            float pk = clampf((basin_peaks_db[k] + 140.0f) / 140.0f, 0.0f, 1.0f);
+            vals[11 + k] = (uint16_t)(pk * 255.0f * sc + 0.5f);
+        }
+    for (int blk = 0; blk < nb2; ++blk)
         for (int yy = 0; yy < ZY_HEADER_H; ++yy)
             for (int xx = 0; xx < 16; ++xx) {
-                uint8_t *px = rgb + ((size_t)yy * w + blk * 16 + xx) * 3;
+                uint16_t *px = rgb + ((size_t)yy * w + blk * 16 + xx) * (size_t)nch;
                 px[0] = vals[blk]; px[1] = vals[blk]; px[2] = vals[blk];
             }
 }
 
-/* reads header; returns 1 if v2 magic found and params filled (res-dependent
+/* reads header; returns 1 if v2/v3 magic found and params filled (res-dependent
  * fields overwritten), 0 otherwise (caller keeps its params = legacy path) */
-static int header_read(const uint8_t *rgb, int w, ZephyrParams *p)
+static int header_read(const uint16_t *rgb, int w, int nch, float maxv, ZephyrParams *p)
 {
-    uint8_t vals[10];
-    for (int blk = 0; blk < 10; ++blk) {
-        int sum = 0;
+    float sc = maxv / 255.0f;
+    uint16_t vals[11]; memset(vals, 0, sizeof vals);
+    for (int blk = 0; blk < 3; ++blk) {
+        float sum = 0.0f;
         for (int yy = 0; yy < ZY_HEADER_H; ++yy)
             for (int xx = 0; xx < 16; ++xx)
-                sum += rgb[((size_t)yy * w + blk * 16 + xx) * 3];
-        vals[blk] = (uint8_t)(sum / (ZY_HEADER_H * 16));
+                sum += (float)rgb[((size_t)yy * w + blk * 16 + xx) * (size_t)nch];
+        vals[blk] = (uint16_t)(sum / (ZY_HEADER_H * 16) / sc + 0.5f);
     }
-    if (vals[0] != 'Z' || vals[1] != 'H' || vals[2] != 2) return 0;
+    if (vals[0] != 'Z' || vals[1] != 'H' || (vals[2] != 2 && vals[2] != 3)) return 0;
+    int nb2 = (vals[2] == 3) ? 11 : 10;
+    for (int blk = 3; blk < nb2; ++blk) {
+        float sum = 0.0f;
+        for (int yy = 0; yy < ZY_HEADER_H; ++yy)
+            for (int xx = 0; xx < 16; ++xx)
+                sum += (float)rgb[((size_t)yy * w + blk * 16 + xx) * (size_t)nch];
+        vals[blk] = (uint16_t)(sum / (ZY_HEADER_H * 16) / sc + 0.5f);
+    }
     p->res = ((int)vals[3] | ((int)vals[4] << 8)) * 16;
     p->sample_rate = vals[5] * 1000;
     p->n_fft = vals[6] * 256;
     p->duration_secs = vals[7];
     p->legacy = vals[9] & 1;
     p->gl_iters = (vals[9] >> 4) & 0xF;
+    if (vals[2] == 3) {
+        int f2 = vals[10];
+        p->depth = (f2 & 1) ? 16 : 8;
+        p->pred = (f2 & 2) ? 1 : 0;
+        p->alpha_mode = (f2 & 4) ? 1 : 0;
+        p->channels = (f2 & 8) ? 4 : 3;
+        p->gate_mode = ((f2 & 16) ? 1 : 0) | ((f2 & 32) ? 2 : 0) | ((f2 & 64) ? 4 : 0) | ((f2 & 128) ? 8 : 0) | ((vals[9] & 2) ? 16 : 0);
+    }
     return 1;
 }
 
@@ -446,13 +511,22 @@ void zephyr_default_params(ZephyrParams *p)
     p->n_fft = 2048;
     p->legacy = 0;
     p->gl_iters = 0;
+    p->depth = 8;
+    p->channels = 3;
+    p->pred = 0;
+    p->alpha_mode = 0;
+    p->gate_mode = 0;
 }
 
 /* ---------------- encode ---------------- */
 
-int zephyr_encode(const ZephyrParams *p_in, const float *samples, size_t n, uint8_t *rgb_out)
+static int encode_core(const ZephyrParams *p_in, const float *samples, size_t n, uint16_t *rgb_out)
 {
     ZephyrParams p = *p_in;
+    if (p.legacy) { p.depth = 8; p.channels = 3; p.pred = 0; p.alpha_mode = 0; p.gate_mode = 0; }
+    if (p.depth != 16) p.depth = 8;
+    int nch = (p.channels >= 4) ? 4 : 3;
+    float maxv = (p.depth == 16) ? 65535.0f : 255.0f;
     const BandDef *bands = p.legacy ? bands_legacy : bands_v2;
     int nb = p.legacy ? 5 : 9;
     size_t target = (size_t)p.sample_rate * (size_t)p.duration_secs;
@@ -487,13 +561,16 @@ int zephyr_encode(const ZephyrParams *p_in, const float *samples, size_t n, uint
     /* legacy zone measured over full res: emulate by zone over [0, res-chroma) */
     int legacy_zone_h = (p.res / ZY_BARS) * ZY_BARS; /* legacy: 10 bars over full height (Python-exact) */
 
-    memset(rgb_out, 0, (size_t)p.res * p.res * 3);
+    memset(rgb_out, 0, (size_t)p.res * p.res * (size_t)nch * sizeof(uint16_t));
+    if (nch == 4) { uint16_t av = (uint16_t)maxv; for (size_t i = 3; i < (size_t)p.res * p.res * 4; i += 4) rgb_out[i] = av; }
 
     /* band data planes (mag dB norm, sin, cos) */
     float *plane = (float *)xmalloc(sizeof(float) * (size_t)feat_w * (size_t)(zone_h > 0 ? zone_h : 1));
     float *band_in = (float *)xmalloc(sizeof(float) * (size_t)bins * (size_t)frames);
     if (!plane || !band_in) { free(y); free(plane); free(band_in); spec_free(&sp); return -1; }
 
+    float basin_peak_db[16];
+    for (int k = 0; k < 16; ++k) basin_peak_db[k] = -140.0f;
     for (int k = 0; k < nb; ++k) {
         int y0, y1, b0, b1;
         if (p.legacy) {
@@ -534,7 +611,7 @@ int zephyr_encode(const ZephyrParams *p_in, const float *samples, size_t n, uint
                 for (int r = 0; r < bh; ++r)
                     for (int tt = 0; tt < feat_w; ++tt) {
                         float v = clampf(dst[(size_t)r * feat_w + tt], 0.0f, 1.0f);
-                        rgb_out[((size_t)(y0 + r) * p.res + ZY_SIDE_W + tt) * 3 + c] = (uint8_t)(v * 255.0f + 0.5f);
+                        rgb_out[((size_t)(y0 + r) * p.res + ZY_SIDE_W + tt) * nch + c] = (v * maxv + 0.5f);
                     }
             }
         } else {
@@ -553,9 +630,41 @@ int zephyr_encode(const ZephyrParams *p_in, const float *samples, size_t n, uint
                     sn[(size_t)b * frames + tt] = m * sp.sinp[o];
                     cs[(size_t)b * frames + tt] = m * sp.cosp[o];
                 }
+            if (p.pred) {
+                /* predictive phase: store residual phasor rho = phi - phi_prev - Omega_k.
+                   Smooth/small -> survives freq resize + quantization. */
+                float adv = frames > 1 ? (float)(target - 1) / (float)(frames - 1) : 0.0f;
+                for (int b = 0; b < bw; ++b) {
+                    float om = 6.283185307f * (float)(b0 + b) * adv / (float)p.n_fft;
+                    float prev = 0.0f;
+                    for (int tt = 0; tt < frames; ++tt) {
+                        size_t oi = (size_t)b * frames + tt;
+                        float ph = atan2f(sn[oi], cs[oi]);
+                        float pred_ph = tt == 0 ? ph : prev + om;
+                        float rho = tt == 0 ? ph : zy_wrap_pi(ph - pred_ph);
+                        prev = pred_ph + rho;
+                        float mm = mg[oi];
+                        sn[oi] = mm * sinf(rho);
+                        cs[oi] = mm * cosf(rho);
+                    }
+                }
+            }
             resize2d(mg, bw, frames, dm, bh, feat_w);
             resize2d(sn, bw, frames, ds, bh, feat_w);
             resize2d(cs, bw, frames, dc, bh, feat_w);
+            if (p.gate_mode & 4) {
+                /* per-basin self-normalization (DADASPEC-style): each basin's
+                   dB peak becomes its own full-range reference; the peak is
+                   stored in the header strip so decode inverts exactly. */
+                float pk = -100.0f; /* guard: bins under -100 dB are floor noise */
+                for (size_t i = 0; i < (size_t)bh * (size_t)feat_w; ++i) {
+                    float dbi = 20.0f * log10f(fmaxf(dm[i], 1e-7f));
+                    if (dbi > pk) pk = dbi;
+                }
+                if (pk > 0.0f) pk = 0.0f;
+                if (pk < -ZY_DB_RANGE) pk = -ZY_DB_RANGE;
+                basin_peak_db[k] = pk;
+            }
             for (int r = 0; r < bh; ++r)
                 for (int tt = 0; tt < feat_w; ++tt) {
                     size_t di = (size_t)r * feat_w + tt;
@@ -566,10 +675,25 @@ int zephyr_encode(const ZephyrParams *p_in, const float *samples, size_t n, uint
                     float hyp = sqrtf(ds[di] * ds[di] + dc[di] * dc[di]);
                     float s = hyp > 1e-12f ? ds[di] / hyp : 0.0f;
                     float co = hyp > 1e-12f ? dc[di] / hyp : 1.0f;
-                    uint8_t *px = rgb_out + ((size_t)(y0 + r) * p.res + ZY_SIDE_W + tt) * 3;
-                    px[0] = (uint8_t)(clampf((db + ZY_DB_RANGE) / ZY_DB_RANGE, 0.0f, 1.0f) * 255.0f + 0.5f);
-                    px[1] = (uint8_t)(clampf(s * 0.5f + 0.5f, 0.0f, 1.0f) * 255.0f + 0.5f);
-                    px[2] = (uint8_t)(clampf(co * 0.5f + 0.5f, 0.0f, 1.0f) * 255.0f + 0.5f);
+                    uint16_t *px = rgb_out + ((size_t)(y0 + r) * p.res + ZY_SIDE_W + tt) * nch;
+                    float dbn = (p.gate_mode & 4)
+                        ? clampf((db - basin_peak_db[k] + 100.0f) / 100.0f, 0.0f, 1.0f)
+                        : clampf((db + ZY_DB_RANGE) / ZY_DB_RANGE, 0.0f, 1.0f);
+                    float rn = (p.gate_mode & 1) ? sqrtf(dbn) : dbn; /* gamma-balanced R: codec visual balance */
+                    float gg = (p.gate_mode & 2) ? clampf((db + 100.0f) / 40.0f, 0.0f, 1.0f) : 1.0f;
+                    px[0] = (uint16_t)(rn * maxv + 0.5f);
+                    px[1] = (uint16_t)(clampf(gg * (s * 0.5f + 0.5f), 0.0f, 1.0f) * maxv + 0.5f);
+                    px[2] = (uint16_t)(clampf(gg * (co * 0.5f + 0.5f), 0.0f, 1.0f) * maxv + 0.5f);
+                    if (nch == 4) {
+                        float resid = 1.0f;
+                        if (p.alpha_mode && p.depth == 8) {
+                            float step = ZY_DB_RANGE / 255.0f;
+                            float q01 = floorf(dbn * 255.0f + 0.5f) / 255.0f;
+                            float dq_db = q01 * ZY_DB_RANGE - ZY_DB_RANGE;
+                            resid = clampf(0.5f + (db - dq_db) / step, 0.0f, 1.0f);
+                        }
+                        px[3] = (uint16_t)(resid * maxv + 0.5f);
+                    }
                 }
             free(dm); free(ds); free(dc);
         }
@@ -592,11 +716,31 @@ int zephyr_encode(const ZephyrParams *p_in, const float *samples, size_t n, uint
                     float rr, gg, bb;
                     hsv2rgb(v, 0.85f, 0.95f, &rr, &gg, &bb);
                     int chroma_y0 = p.legacy ? 9 * chroma_h : p.res - chroma_h;
-                    uint8_t *px = rgb_out + ((size_t)(chroma_y0 + r) * p.res + ZY_SIDE_W + t) * 3;
-                    px[0] = (uint8_t)(rr * 255.0f); px[1] = (uint8_t)(gg * 255.0f); px[2] = (uint8_t)(bb * 255.0f);
+                    uint16_t *px = rgb_out + ((size_t)(chroma_y0 + r) * p.res + ZY_SIDE_W + t) * nch;
+                    px[0] = (rr * maxv); px[1] = (gg * maxv); px[2] = (bb * maxv);
                 }
         }
         free(chroma); free(dst);
+    }
+
+    /* time-sync markers: 16 ticks across the chroma strip, tick k has height
+       2+k px (white) -- humans/AI can locate position + recover crop/scale
+       even when the tile is resized or JPEG-mangled. Decorative (decode
+       ignores chroma), drawn in both layouts. */
+    {
+        int chroma_y0 = p.legacy ? 9 * chroma_h : p.res - chroma_h;
+        for (int k = 0; k < 16; ++k) {
+            int col = feat_w > 1 ? k * (feat_w - 1) / 15 : 0;
+            int hgt = 2 + k;
+            if (hgt > chroma_h) hgt = chroma_h;
+            for (int r = 0; r < hgt; ++r)
+                for (int dx = 0; dx < 3; ++dx) {
+                    int tt = col + dx;
+                    if (tt >= feat_w) continue;
+                    uint16_t *px = rgb_out + ((size_t)(chroma_y0 + r) * p.res + ZY_SIDE_W + tt) * nch;
+                    px[0] = (uint16_t)maxv; px[1] = (uint16_t)maxv; px[2] = (uint16_t)maxv;
+                }
+        }
     }
 
     /* left sidebar: mean spectrum profile (v2: tinted per band for variety) */
@@ -619,7 +763,9 @@ int zephyr_encode(const ZephyrParams *p_in, const float *samples, size_t n, uint
                 if (p.legacy) {
                     bin = yy * bins / p.res;
                 } else if (yy >= zone_y0 && yy < zone_y0 + zone_h) {
-                    bin = (yy - zone_y0) * bins / zone_h;
+                    int rel = yy - zone_y0;
+                    if (p.gate_mode & 8) rel = zone_h - 1 - rel; /* flipped freq axis */
+                    bin = rel * bins / zone_h;
                 } else {
                     bin = 0;
                 }
@@ -645,10 +791,10 @@ int zephyr_encode(const ZephyrParams *p_in, const float *samples, size_t n, uint
                     if (x < 0.01f) { rr = gg = bb = 0.0f; }
                 }
                 for (int xx = 0; xx < ZY_SIDE_W; ++xx) {
-                    uint8_t *px = rgb_out + ((size_t)yy * p.res + xx) * 3;
-                    px[0] = (uint8_t)(clampf(rr, 0, 1) * 255.0f);
-                    px[1] = (uint8_t)(clampf(gg, 0, 1) * 255.0f);
-                    px[2] = (uint8_t)(clampf(bb, 0, 1) * 255.0f);
+                    uint16_t *px = rgb_out + ((size_t)yy * p.res + xx) * nch;
+                    px[0] = (clampf(rr, 0, 1) * maxv);
+                    px[1] = (clampf(gg, 0, 1) * maxv);
+                    px[2] = (clampf(bb, 0, 1) * maxv);
                 }
             }
             free(prof);
@@ -657,16 +803,39 @@ int zephyr_encode(const ZephyrParams *p_in, const float *samples, size_t n, uint
 
     /* right sidebar: original peak, uniform (decoder reads row-mean of R in first rows) */
     {
-        uint8_t pv = (uint8_t)(clampf(peak, 0.0f, 1.0f) * 255.0f + 0.5f);
+        uint16_t pv = (uint16_t)(clampf(peak, 0.0f, 1.0f) * maxv + 0.5f);
         for (int yy = 0; yy < p.res; ++yy)
             for (int xx = 0; xx < ZY_SIDE_W; ++xx) {
-                uint8_t *px = rgb_out + ((size_t)yy * p.res + (p.res - ZY_SIDE_W + xx)) * 3;
+                uint16_t *px = rgb_out + ((size_t)yy * p.res + (p.res - ZY_SIDE_W + xx)) * nch;
                 px[0] = pv; px[1] = pv; px[2] = pv;
             }
         /* v2: keep peak readable below header too (header overwrites top rows at left only) */
     }
 
-    if (!p.legacy) header_write(rgb_out, p.res, &p, nb);
+    if ((p.gate_mode & 16) && !p.legacy) {
+        /* JPEG/bitrate-survivable variant: replace the feature area with
+           8x8 block-constant means (aligned to the feature origin).
+           DCT compression then mostly preserves the values; phase is
+           abandoned (decode reconstructs it with GL from magnitude). */
+        int fx0 = ZY_SIDE_W, fy0 = zone_y0, fx1 = ZY_SIDE_W + feat_w, fy1 = zone_y0 + zone_h;
+        for (int by = fy0; by < fy1; by += 8)
+            for (int bx = fx0; bx < fx1; bx += 8) {
+                int bw2 = fx1 - bx < 8 ? fx1 - bx : 8, bh2 = fy1 - by < 8 ? fy1 - by : 8;
+                float acc[4] = {0, 0, 0, 0};
+                for (int yy = by; yy < by + bh2; ++yy)
+                    for (int xx = bx; xx < bx + bw2; ++xx) {
+                        const uint16_t *px = rgb_out + ((size_t)yy * p.res + xx) * (size_t)nch;
+                        for (int c = 0; c < nch; ++c) acc[c] += (float)px[c];
+                    }
+                float inv = 1.0f / (float)(bw2 * bh2);
+                for (int yy = by; yy < by + bh2; ++yy)
+                    for (int xx = bx; xx < bx + bw2; ++xx) {
+                        uint16_t *px = rgb_out + ((size_t)yy * p.res + xx) * (size_t)nch;
+                        for (int c = 0; c < nch; ++c) px[c] = (uint16_t)(acc[c] * inv + 0.5f);
+                    }
+            }
+    }
+    if (!p.legacy) header_write(rgb_out, p.res, nch, maxv, &p, nb, basin_peak_db);
 
     free(y); free(plane); free(band_in); spec_free(&sp);
     return 0;
@@ -674,12 +843,15 @@ int zephyr_encode(const ZephyrParams *p_in, const float *samples, size_t n, uint
 
 /* ---------------- decode ---------------- */
 
-int zephyr_decode(const ZephyrParams *p_in, const uint8_t *rgb, float *samples_out)
+static int decode_core(const ZephyrParams *p_in, const uint16_t *rgb, float *samples_out)
 {
     ZephyrParams p = *p_in;
+    int nch = (p.channels >= 4) ? 4 : 3;
+    float maxv = (p.depth == 16) ? 65535.0f : 255.0f;
     /* v2 posters are self-describing: adopt header params when present */
-    int hdr_ok = header_read(rgb, p.res, &p);
+    int hdr_ok = header_read(rgb, p.res, nch, maxv, &p);
     (void)hdr_ok;
+    if (p_in->gl_iters > 0) p.gl_iters = p_in->gl_iters; /* caller GL count wins over encode-time stored value */
     const BandDef *bands = p.legacy ? bands_legacy : bands_v2;
     int nb = p.legacy ? 5 : 9;
     int bins = p.n_fft / 2 + 1;
@@ -696,8 +868,8 @@ int zephyr_decode(const ZephyrParams *p_in, const uint8_t *rgb, float *samples_o
         float acc = 0.0f;
         for (int yy = 0; yy < rows; ++yy)
             for (int xx = 0; xx < ZY_SIDE_W; ++xx)
-                acc += (float)rgb[((size_t)yy * p.res + (p.res - ZY_SIDE_W + xx)) * 3];
-        peak = acc / (float)(rows * ZY_SIDE_W) / 255.0f;
+                acc += (float)rgb[((size_t)yy * p.res + (p.res - ZY_SIDE_W + xx)) * nch];
+        peak = acc / (float)(rows * ZY_SIDE_W) / maxv;
     }
 
     int header_h = p.legacy ? 0 : ZY_HEADER_H;
@@ -712,6 +884,15 @@ int zephyr_decode(const ZephyrParams *p_in, const uint8_t *rgb, float *samples_o
     sp.cosp = (float *)calloc((size_t)bins * (size_t)frames, sizeof(float));
     if (!sp.mag || !sp.sinp || !sp.cosp) { spec_free(&sp); return -1; }
     sp.bins = bins; sp.frames = frames;
+
+    /* basin-norm inverse offsets (header blocks 11..): dbn_eff = dbn + off[k] */
+    float basin_off[16];
+    for (int k = 0; k < 16; ++k) basin_off[k] = 0.0f;
+    if ((p.gate_mode & 4) && hdr_ok)
+        for (int k = 0; k < nb && k < 16; ++k) {
+            const uint16_t *px = rgb + ((size_t)8 * p.res + (11 + k) * 16 + 8) * (size_t)nch;
+            basin_off[k] = (float)px[0] / maxv - 1.0f;
+        }
 
     for (int k = 0; k < nb; ++k) {
         int y0, y1, b0, b1;
@@ -744,9 +925,24 @@ int zephyr_decode(const ZephyrParams *p_in, const uint8_t *rgb, float *samples_o
             for (int r = 0; r < bh; ++r)
                 for (int t = 0; t < feat_w; ++t)
                     imgp[c][(size_t)r * feat_w + t] =
-                        (float)rgb[((size_t)(y0 + r) * p.res + ZY_SIDE_W + t) * 3 + c] / 255.0f;
+                        (float)rgb[((size_t)(y0 + r) * p.res + ZY_SIDE_W + t) * nch + c] / maxv;
+        }
+        float *imgp3 = NULL;
+        if (!p.legacy && p.alpha_mode && nch == 4 && p.depth == 8) {
+            imgp3 = (float *)xmalloc(sizeof(float) * (size_t)bh * (size_t)feat_w);
+            if (imgp3)
+                for (int r = 0; r < bh; ++r)
+                    for (int tt = 0; tt < feat_w; ++tt)
+                        imgp3[(size_t)r * feat_w + tt] =
+                            (float)rgb[((size_t)(y0 + r) * p.res + ZY_SIDE_W + tt) * nch + 3] / maxv;
         }
         if (p.legacy) {
+            if (p.gate_mode & 16) { /* jpeg-safe: stored phasor is block-mean mush:
+                   replace with neutral (sin,cos)=(0,1) so decode derives
+                   magnitude-weighted zero phase; GL seed then rebuilds. */
+                size_t fn = (size_t)bh * (size_t)feat_w;
+                for (size_t i = 0; i < fn; ++i) { imgp[1][i] = 0.0f; imgp[2][i] = imgp[0][i]; }
+            }
             srcs[0] = imgp[0]; srcs[1] = imgp[1]; srcs[2] = imgp[2];
             dsts[0] = dec_m; dsts[1] = dec_s; dsts[2] = dec_c;
             for (int c = 0; c < 3; ++c) resize2d(srcs[c], bh, feat_w, dsts[c], bw, frames);
@@ -766,28 +962,55 @@ int zephyr_decode(const ZephyrParams *p_in, const uint8_t *rgb, float *samples_o
                 for (int tt = 0; tt < feat_w; ++tt) {
                     size_t ii = (size_t)r * feat_w + tt;
                     float dbn = clampf(imgp[0][ii], 0.0f, 1.0f);
+                    if (p.gate_mode & 1) dbn = dbn * dbn; /* gamma inverse */
+                    if (imgp3) dbn = clampf(dbn + (imgp3[ii] - 0.5f) / 255.0f, 0.0f, 1.0f);
+                    if (p.gate_mode & 4) dbn = clampf(dbn * (100.0f / ZY_DB_RANGE) + basin_off[k], 0.0f, 1.0f); /* basin-norm inverse: 100 dB window under basin peak */
                     float m = powf(10.0f, (dbn * ZY_DB_RANGE - ZY_DB_RANGE) / 20.0f);
-                    float s = clampf(imgp[1][ii] * 2.0f - 1.0f, -1.0f, 1.0f);
-                    float co = clampf(imgp[2][ii] * 2.0f - 1.0f, -1.0f, 1.0f);
+                    float s, co;
+                    if (p.gate_mode & 2) {
+                        float dbv = dbn * ZY_DB_RANGE - ZY_DB_RANGE; /* effective global dB (post basin-offset) */
+                        float g2 = clampf((dbv + 100.0f) / 40.0f, 0.0f, 1.0f);
+                        if (g2 > 1e-3f) {
+                            s = clampf(2.0f * (imgp[1][ii] / g2) - 1.0f, -1.0f, 1.0f);
+                            co = clampf(2.0f * (imgp[2][ii] / g2) - 1.0f, -1.0f, 1.0f);
+                        } else { s = 0.0f; co = 1.0f; }
+                    } else {
+                        s = clampf(imgp[1][ii] * 2.0f - 1.0f, -1.0f, 1.0f);
+                        co = clampf(imgp[2][ii] * 2.0f - 1.0f, -1.0f, 1.0f);
+                    }
                     imgp[0][ii] = m; imgp[1][ii] = m * s; imgp[2][ii] = m * co;
                 }
             srcs[0] = imgp[0]; srcs[1] = imgp[1]; srcs[2] = imgp[2];
             dsts[0] = dec_m; dsts[1] = dec_s; dsts[2] = dec_c;
             for (int c = 0; c < 3; ++c) resize2d(srcs[c], bh, feat_w, dsts[c], bw, frames);
-            for (int b = 0; b < bw; ++b)
+            float adv = frames > 1 ? (float)(target - 1) / (float)(frames - 1) : 0.0f;
+            for (int b = 0; b < bw; ++b) {
+                float om = 6.283185307f * (float)(b0 + b) * adv / (float)p.n_fft;
+                float phiprev = 0.0f;
                 for (int tt = 0; tt < frames; ++tt) {
                     size_t o = (size_t)(b0 + b) * frames + tt;
                     size_t ii = (size_t)b * frames + tt;
                     float hyp = sqrtf(dec_s[ii] * dec_s[ii] + dec_c[ii] * dec_c[ii]);
                     sp.mag[o] = dec_m[ii] > 0.0f ? dec_m[ii] : 0.0f;
-                    sp.sinp[o] = hyp > 1e-12f ? dec_s[ii] / hyp : 0.0f;
-                    sp.cosp[o] = hyp > 1e-12f ? dec_c[ii] / hyp : 1.0f;
+                    if (p.pred) {
+                        float rho = atan2f(dec_s[ii], dec_c[ii]);
+                        float phi = tt == 0 ? rho : phiprev + om + rho;
+                        phiprev = tt == 0 ? phi : phiprev + om + rho;
+                        sp.sinp[o] = sinf(phi);
+                        sp.cosp[o] = cosf(phi);
+                    } else {
+                        sp.sinp[o] = hyp > 1e-12f ? dec_s[ii] / hyp : 0.0f;
+                        sp.cosp[o] = hyp > 1e-12f ? dec_c[ii] / hyp : 1.0f;
+                    }
                 }
+            }
         }
         for (int c = 0; c < 3; ++c) free(imgp[c]);
+        free(imgp3);
         free(dec_c); free(dec_s); free(dec_m);
     }
 
+    if ((p.gate_mode & 16) && p.gl_iters == 0) p.gl_iters = 16; /* jpeg-safe needs GL phase */
     if (p.gl_iters > 0) gl_polish(&sp, p.n_fft, hop, target, p.gl_iters, p.legacy ? 0 : 1);
 
     if (p.legacy) {
@@ -804,4 +1027,57 @@ int zephyr_decode(const ZephyrParams *p_in, const uint8_t *rgb, float *samples_o
     }
     spec_free(&sp);
     return 0;
+}
+
+/* ---------------- public wrappers ---------------- */
+
+int zephyr_encode_gen(const ZephyrParams *p, const float *samples, size_t n, uint16_t *out)
+{
+    return encode_core(p, samples, n, out);
+}
+
+/* Peek duration (seconds) + sample rate from a tile header without decoding.
+   Returns sr*dur samples the decoded tile will produce; 0 if no valid header. */
+size_t zephyr_tile_samples(const uint16_t *rgb, int w, int nch, float maxv)
+{
+    if (!rgb || w < 16 * 12 || nch < 1) return 0;
+    uint16_t vals[12];
+    for (int i = 0; i < 12; ++i) {
+        const uint16_t *px = rgb + (size_t)(i * 16 + 8) * (size_t)nch;
+        vals[i] = (uint16_t)((float)px[0] / maxv * 255.0f + 0.5f);
+    }
+    if (vals[0] != 90 || vals[1] != 72) return 0; /* 'Z','H' */
+    size_t sr = vals[5] ? (size_t)vals[5] * 1000 : 48000;
+    size_t dur = vals[7] ? vals[7] : 4;
+    return sr * dur;
+}
+
+int zephyr_decode_gen(const ZephyrParams *p, const uint16_t *px, float *samples_out)
+{
+    return decode_core(p, px, samples_out);
+}
+
+int zephyr_encode(const ZephyrParams *p_in, const float *samples, size_t n, uint8_t *rgb_out)
+{
+    ZephyrParams p = *p_in;
+    p.depth = 8; p.channels = 3; p.pred = 0; p.alpha_mode = 0; p.gate_mode = 0;
+    uint16_t *tmp = (uint16_t *)xmalloc(sizeof(uint16_t) * (size_t)p.res * p.res * 3);
+    if (!tmp) return -1;
+    int rc = encode_core(&p, samples, n, tmp);
+    if (!rc)
+        for (size_t i = 0; i < (size_t)p.res * p.res * 3; ++i) rgb_out[i] = (uint8_t)tmp[i];
+    free(tmp);
+    return rc;
+}
+
+int zephyr_decode(const ZephyrParams *p_in, const uint8_t *rgb, float *samples_out)
+{
+    ZephyrParams p = *p_in;
+    p.depth = 8; p.channels = 3;
+    uint16_t *tmp = (uint16_t *)xmalloc(sizeof(uint16_t) * (size_t)p.res * p.res * 3);
+    if (!tmp) return -1;
+    for (size_t i = 0; i < (size_t)p.res * p.res * 3; ++i) tmp[i] = rgb[i];
+    int rc = decode_core(&p, tmp, samples_out);
+    free(tmp);
+    return rc;
 }

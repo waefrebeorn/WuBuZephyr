@@ -67,13 +67,18 @@ def metrics(ref, est):
     Mh = np.abs(librosa.stft(est.astype(np.float32), n_fft=2048, hop_length=512))
     m = min(M.shape[1], Mh.shape[1])
     spec_conv = float(np.linalg.norm(M[:, :m] - Mh[:, :m]) / max(np.linalg.norm(M[:, :m]), 1e-30))
-    # transient lag via xcorr on the loudest 0.5 s window
+    # transient lag via FFT xcorr on an 8192-sample window around the peak
     lag = 0
     pk = int(np.argmax(np.abs(ref)))
-    a, b = max(0, pk - SR // 4), min(n, pk + SR // 4)
+    a, b = max(0, pk - 4096), min(n, pk + 4096)
     if b - a > 1024:
-        x = np.correlate(ref[a:b], est[a:b], mode="full")
-        lag = int(np.argmax(x) - (len(x) // 2))
+        x0, x1 = ref[a:b], est[a:b]
+        L = 1 << int(np.ceil(np.log2(len(x0) + len(x1))))
+        X = np.fft.rfft(x0, L) * np.conj(np.fft.rfft(x1, L))
+        xc = np.fft.irfft(X, L)
+        maxlag = 2048
+        seg = np.concatenate([xc[:maxlag + 1], xc[-maxlag:]])
+        lag = int(np.argmax(seg)) - maxlag if np.argmax(seg) > maxlag else int(np.argmax(seg))
     rms_err_db = 20 * np.log10(max(np.sqrt(np.mean(est ** 2)), 1e-12) /
                                max(np.sqrt(np.mean(ref ** 2)), 1e-12))
     # HF energy ratio (>16 kHz), dB(est/ref)
