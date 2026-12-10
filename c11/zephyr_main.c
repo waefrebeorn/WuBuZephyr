@@ -1329,6 +1329,29 @@ static int gaad_append(float **all, size_t *alln, size_t *allcap, const float *s
     *alln += n;
     return 0;
 }
+typedef struct { int blk; float val; } GaadExpBlk;
+/* header-match score for a candidate tile shift: mean abs deviation of
+   known ZH block means (0..255 scale) from sidecar-truth values */
+static double gaad_hdr_score(const uint16_t *canvas, int pw, int ph, int pnch, float sc,
+                             const GaadExpBlk *expb, int ne, int rx, int ry, int dx, int dy,
+                             float bwpx, float bhpx) {
+    double acc = 0;
+    for (int bi = 0; bi < ne; ++bi) {
+        float fx0 = rx + dx + expb[bi].blk * bwpx, fy0 = ry + dy;
+        int x0 = (int)(fx0 + 0.5f), y0 = (int)(fy0 + 0.5f);
+        int x1 = (int)(fx0 + bwpx + 0.5f), y1 = (int)(fy0 + bhpx + 0.5f);
+        if (x0 < 0) x0 = 0; if (y0 < 0) y0 = 0;
+        if (x1 > pw) x1 = pw; if (y1 > ph) y1 = ph;
+        double sm = 0; int cnt = 0;
+        for (int yy = y0; yy < y1; ++yy) {
+            const uint16_t *rp = canvas + ((size_t)yy * pw + x0) * (size_t)pnch;
+            for (int xx = x0; xx < x1; ++xx) { sm += rp[(xx - x0) * pnch]; cnt++; }
+        }
+        float meanv = cnt ? (float)(sm / cnt) / sc : 0.0f;
+        acc += fabs((double)meanv - expb[bi].val);
+    }
+    return acc;
+}
 /* exact-file fallback: decode <poster_dir>/<hi_file> (octave companion)
    when the composite rect is degenerate or corrupt. Returns 0 on success
    with seg/frames filled (caller frees seg). */
@@ -1405,7 +1428,7 @@ static int do_gaad_decode(const char *poster_png, const char *out_wav, int gl_it
         }
     }
     float *all = NULL; size_t alln = 0, allcap = 0;
-    int ntiles = 0, nfail = 0;
+    int ntiles = 0, nfail = 0, naligned = 0;
     const char *cur = txt;
     while (cur < txt + jlen && (cur = strstr(cur, "\"i\": ")) != NULL) {
         const char *end = strstr(cur, "},");
@@ -1436,6 +1459,72 @@ static int do_gaad_decode(const char *poster_png, const char *out_wav, int gl_it
                 nfail++;
             }
             cur = end + 1; continue;
+        }
+        /* per-tile alignment: photo warp residuals shift leaf rects by a
+           few poster px, which destroys res512 composites (measured: 6px
+           shift -> logspec 2.17 vs 0.37). Search the integer shift whose
+           header-block means best match the known ZH values (sidecar
+           truth), accept only on >10% score improvement over (0,0). */
+        {
+            const int hbw = res >= 512 ? 16 : (res >= 256 ? 8 : 4);
+            float sc = maxv / 255.0f;
+            GaadExpBlk expb[40]; int ne = 0;
+            expb[ne++] = (GaadExpBlk){0, (float)'Z'};
+            expb[ne++] = (GaadExpBlk){1, (float)'H'};
+            expb[ne++] = (GaadExpBlk){3, (float)((res / 16) & 0xFF)};
+            expb[ne++] = (GaadExpBlk){4, (float)((res / 16) >> 8)};
+            expb[ne++] = (GaadExpBlk){5, (float)(sr / 1000)};
+            if (dur_s > 0) expb[ne++] = (GaadExpBlk){7, (float)dur_s};
+            if (gate >= 0) {
+                expb[ne++] = (GaadExpBlk){9, (float)(((gate & 16) ? 2 : 0) | ((gate & 32) ? 8 : 0) | ((gate & 64) ? 4 : 0))};
+                expb[ne++] = (GaadExpBlk){10, (float)(((depth == 16) ? 1 : 0) | (pnch >= 4 ? 8 : 0) |
+                    ((gate & 1) ? 16 : 0) | ((gate & 2) ? 32 : 0) | ((gate & 4) ? 64 : 0) | ((gate & 8) ? 128 : 0))};
+                int miscv = ((gate & 128) ? 128 : 0) | ((gate & 256) ? 64 : 0) | ((gate & 512) ? 32 : 0) |
+                            ((gate & 2048) ? 16 : 0) | ((gate & 8192) ? 8 : 0) | ((gate & 4096) ? 2 : 0) | ((gate & 1024) ? 4 : 0);
+                expb[ne++] = (GaadExpBlk){(res >= 512 ? 30 : 20), (float)miscv};
+            }
+            {   /* basin peak blocks from sidecar */
+                const char *pk = strstr(cur, "\"peaks\": [");
+                if (pk && (size_t)(pk - cur) < olen) {
+                    const char *pp = pk + strlen("\"peaks\": [");
+                    int kk = 0;
+                    while (kk < 16 && ne < 40 && *pp && *pp != ']') {
+                        char *ep = NULL;
+                        long v = strtol(pp, &ep, 10);
+                        if (ep == pp) break;
+                        expb[ne++] = (GaadExpBlk){11 + kk, (float)v};
+                        kk++;
+                        pp = ep;
+                        while (*pp == ' ' || *pp == ',') ++pp;
+                    }
+                }
+            }
+            float sxr = (float)rw / (float)res, syr = (float)rh / (float)res;
+            float bwpx = hbw * sxr, bhpx = 16.0f * syr;
+            int range = (int)(14.0f * rect_sx + 0.5f);
+            if (range < 3) range = 3; if (range > 14) range = 14;
+            double best_sc = gaad_hdr_score(canvas, pw, ph, pnch, sc, expb, ne, rx, ry, 0, 0, bwpx, bhpx);
+            double base_sc = best_sc;
+            int bdx = 0, bdy = 0;
+            for (int dy = -range; dy <= range; dy += 2)
+                for (int dx = -range; dx <= range; dx += 2) {
+                    double s2 = gaad_hdr_score(canvas, pw, ph, pnch, sc, expb, ne, rx, ry, dx, dy, bwpx, bhpx);
+                    if (s2 < best_sc) { best_sc = s2; bdx = dx; bdy = dy; }
+                }
+            for (int dy = bdy - 1; dy <= bdy + 1; ++dy)
+                for (int dx = bdx - 1; dx <= bdx + 1; ++dx) {
+                    if (dx < -range || dx > range || dy < -range || dy > range) continue;
+                    double s2 = gaad_hdr_score(canvas, pw, ph, pnch, sc, expb, ne, rx, ry, dx, dy, bwpx, bhpx);
+                    if (s2 < best_sc) { best_sc = s2; bdx = dx; bdy = dy; }
+                }
+            if ((bdx || bdy) && best_sc < base_sc * 0.9) {
+                rx += bdx; ry += bdy;
+                if (rx < 0) { rw += rx; rx = 0; }
+                if (ry < 0) { rh += ry; ry = 0; }
+                if (rx + rw > pw) rw = pw - rx;
+                if (ry + rh > ph) rh = ph - ry;
+                naligned++;
+            }
         }
         uint16_t *tile = (uint16_t *)malloc(sizeof(uint16_t) * (size_t)res * res * (size_t)pnch);
         if (!tile) break;
@@ -1505,7 +1594,7 @@ static int do_gaad_decode(const char *poster_png, const char *out_wav, int gl_it
     free(canvas); free(txt);
     if (!alln) { fprintf(stderr, "gaad-decode: no tiles decoded\n"); free(all); return 1; }
     int rc = zephyr_wav_write(out_wav, all, 1, sr, alln, 1);
-    printf("gaad-decode: %d tiles (%d failed) -> %s (%zu frames)\n", ntiles, nfail, out_wav, alln);
+    printf("gaad-decode: %d tiles (%d failed, %d aligned) -> %s (%zu frames)\n", ntiles, nfail, naligned, out_wav, alln);
     free(all);
     return rc ? 1 : 0;
 }
