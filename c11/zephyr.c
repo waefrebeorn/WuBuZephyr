@@ -645,7 +645,7 @@ static float cividis_invert(float r, float g, float b)
  * [5]=sr/1000 [6]=n_fft/256 [7]=duration [8]=bands [9]=flags(legacy|gl<<4) */
 /* header block width: 16px at res>=512 (legacy layout, byte-identical);
    compact 8px below (basin blocks fit x<160, misc at block 20) */
-static int zy_hdr_bw(int res) { return res >= 512 ? 16 : 8; }
+static int zy_hdr_bw(int res) { return res >= 512 ? 16 : (res >= 256 ? 8 : 4); }
 static int zy_hdr_misc_blk(int res) { return res >= 512 ? 30 : 20; }
 
 static void header_write(uint16_t *rgb, int w, int nch, float maxv, const ZephyrParams *p, int nbands,
@@ -684,7 +684,7 @@ static void header_write(uint16_t *rgb, int w, int nch, float maxv, const Zephyr
     /* misc flags block 30 (res >= 512 only; block 31 collides with the right
        sidebar at res 512): value 255 if blockchroma (gate 128) else 0.
        Written unconditionally so decode never reads stale pixels. */
-    if (w >= 256) {
+    if (w >= 128) {
         int mblk = zy_hdr_misc_blk(w) * hbw;
         for (int yy = 0; yy < ZY_HEADER_H; ++yy)
             for (int xx = 0; xx < hbw; ++xx) {
@@ -712,7 +712,7 @@ static int header_read(const uint16_t *rgb, int w, int nch, float maxv, ZephyrPa
     }
     if (vals[0] != 'Z' || vals[1] != 'H' || (vals[2] != 2 && vals[2] != 3)) return 0;
     int misc31 = 0;
-    if (w >= 256) {
+    if (w >= 128) {
         float sum = 0.0f;
         int mblk = zy_hdr_misc_blk(w) * hbw;
         for (int yy = 0; yy < ZY_HEADER_H; ++yy)
@@ -1448,7 +1448,7 @@ static int decode_core(const ZephyrParams *p_in, const uint16_t *rgb, float *sam
     float basin_off[16];
     for (int k = 0; k < 16; ++k) basin_off[k] = 0.0f;
     float basin_win_dec = 100.0f;
-    if (p.res >= 256) {   /* misc block (30 @16px / 20 @8px): basin window bit2 = 50 dB (gate1024) */
+    if (p.res >= 128) {   /* misc block (30 @16px / 20 @8px / 20 @4px): basin window bit2 = 50 dB (gate1024) */
         int hbw = zy_hdr_bw(p.res);
         float sc2 = maxv / 255.0f; float sum30 = 0.0f;
         int mblk = zy_hdr_misc_blk(p.res) * hbw;
@@ -1749,7 +1749,7 @@ int zephyr_encode_gen(const ZephyrParams *p, const float *samples, size_t n, uin
    Returns sr*dur samples the decoded tile will produce; 0 if no valid header. */
 size_t zephyr_tile_samples(const uint16_t *rgb, int w, int nch, float maxv)
 {
-    int hbw = (w >= 512 ? 16 : 8);
+    int hbw = zy_hdr_bw(w);
     if (!rgb || w < hbw * 12 || nch < 1) return 0;
     uint16_t vals[12];
     /* average each 16x16 header block exactly like header_read: a single

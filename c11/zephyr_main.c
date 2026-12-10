@@ -854,7 +854,7 @@ static int do_gaad_shapes_encode(const char *in_wav, const char *out_png, Zephyr
                     float mvw = tp.depth == 16 ? 65535.0f : 255.0f;
                     float scw = mvw / 255.0f;
                     float s8 = 0.0f;
-                    int hbw8 = lres >= 512 ? 16 : 8;
+                    int hbw8 = lres >= 512 ? 16 : (lres >= 256 ? 8 : 4);
                     for (int yy = 0; yy < 16; ++yy) for (int xx = 0; xx < hbw8; ++xx)
                         s8 += (float)tile[((size_t)yy * lres + 8 * hbw8 + xx) * (size_t)nch_out];
                     int nb = (int)(s8 / (16.0f * hbw8) / scw + 0.5f);
@@ -862,7 +862,7 @@ static int do_gaad_shapes_encode(const char *in_wav, const char *out_png, Zephyr
                     npeaks = nb;
                     for (int k = 0; k < nb; ++k) {
                         float sum = 0.0f;
-                        int hbw = lres >= 512 ? 16 : 8;
+                        int hbw = lres >= 512 ? 16 : (lres >= 256 ? 8 : 4);
                         for (int yy = 0; yy < 16; ++yy) for (int xx = 0; xx < hbw; ++xx)
                             sum += (float)tile[((size_t)yy * lres + (11 + k) * hbw + xx) * (size_t)nch_out];
                         tile_peaks[k] = (int)(sum / (16.0f * hbw) / scw + 0.5f);
@@ -995,7 +995,7 @@ static int side_int(const char *obj, size_t len, const char *key, int *v)
 static void gaad_fill_block(uint16_t *tile, int res, int pnch, int blk, uint16_t v)
 {
     const int HH = 16;
-    const int hbw = res >= 512 ? 16 : 8;
+    const int hbw = res >= 512 ? 16 : (res >= 256 ? 8 : 4);
     for (int yy = 0; yy < HH; ++yy)
         for (int xx = 0; xx < hbw; ++xx) {
             uint16_t *px = tile + ((size_t)yy * res + blk * hbw + xx) * (size_t)pnch;
@@ -1009,7 +1009,7 @@ static void gaad_repair_header(uint16_t *tile, int res, int pnch, float maxv, in
     const int HH = 16; /* ZY_HEADER_H in zephyr.c */
     float sc = maxv / 255.0f;
     int vals[11];
-    const int hbw = res >= 512 ? 16 : 8;
+    const int hbw = res >= 512 ? 16 : (res >= 256 ? 8 : 4);
     for (int blk = 0; blk < 11; ++blk) {
         float sum = 0.0f;
         for (int yy = 0; yy < HH; ++yy)
