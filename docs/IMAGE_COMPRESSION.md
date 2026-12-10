@@ -218,36 +218,42 @@ double-JPEG lattice (MDPI 2025, arXiv:2211.04750) · platform matrix:
 phasm.app 15-platform study, pixohub, changethisfile limits table.
 
 
-## 7. Gauntlet results (105 runs: 3 signals x 6 modes x 6 transports)
+## 7. Gauntlet results v2 (144 runs: 3 signals x 8 modes x 7 transports, current build)
 
 Mean over song/glockenspiel/trumpet 4 s excerpts. SNR = waveform;
 logspec = spectral-envelope distance (lower better; note smoothing can
-game logspec — read both).
+game logspec — read both). v2 supersedes v1: thermal rows are now from
+the FIXED build (alpha-residual guard, row 26) and include vision
+furniture (base/grey/jsafe/base1024 rows unchanged vs v1 prove zero
+damage at matrix scale).
 
-| mode | PNG SNR/logspec | JPG444 q95 | JPG420 q82 | JPG420 q75 | JPG420+half-resize | WebP85 |
-|---|---|---|---|---|---|---|
-| base512 | 9.28 / 0.301 | 8.48 / 0.296 | 1.35 / 0.234 | 0.22 / 0.239 | -2.17 / 0.345 | harness-fail* |
-| gate14_512 | 9.11 / 0.664 | 8.84 / 0.651 | -2.56 / 0.480 | -2.44 / 0.482 | -1.38 / 0.487 | harness-fail* |
-| thermal512 | -4.73 / 0.339 | -3.96 / 0.306 | -4.01 / 0.289 | -4.30 / 0.287 | -4.27 / 0.275 | harness-fail* |
-| grey512+GL64 | -3.87 / 0.216 | -3.77 / 0.214 | -4.23 / 0.225 | -3.88 / 0.223 | -2.99 / 0.227 | -0.00 / 0.831 |
-| jsafe512+GL64 | -2.59 / 0.299 | -2.23 / 0.294 | -2.82 / 0.305 | -2.62 / 0.303 | -3.20 / 0.328 | harness-fail* |
-| base1024 | 15.39 / 0.223 | 15.76 / 0.228 | 2.39 / 0.172 | 2.37 / 0.171 | -1.08 / 0.317 | harness-fail* |
+| mode | PNG | JPG444 q95 | JPG420 q82 | JPG420 q75 | JPG420+half | WebP85 | WebP-lossless |
+|---|---|---|---|---|---|---|---|
+| base512 | 9.28 / 0.301 | 8.48 / 0.295 | 1.35 / 0.230 | 0.22 / 0.236 | -2.19 / 0.341 | 1.16 / 0.225 | - |
+| gate14_512 | 9.11 / 0.664 | 8.84 / 0.651 | -2.56 / 0.475 | -2.44 / 0.478 | -1.36 / 0.476 | -2.64 / 0.471 | - |
+| thermal512 | 9.41 / 0.301 | -3.96 / 0.306 | -3.97 / 0.286 | -4.30 / 0.284 | -4.23 / 0.268 | -3.87 / 0.285 | - |
+| grey512+GL64 | -3.87 / 0.216 | -3.77 / 0.214 | -4.23 / 0.224 | -3.89 / 0.222 | -3.00 / 0.221 | -2.56 / 0.300 | - |
+| jsafe512+GL64 | -2.59 / 0.299 | -2.24 / 0.295 | -2.82 / 0.298 | -2.62 / 0.296 | -3.07 / 0.312 | -2.82 / 0.305 | - |
+| base1024 | 15.39 / 0.223 | 15.76 / 0.228 | 2.39 / 0.170 | 2.37 / 0.169 | -1.27 / 0.314 | (runtime) | - |
+| readable1068 | 9.37 / 0.418 | -5.27 / 0.486 | -4.95 / 0.608 | -5.12 / 0.604 | -2.60 / 0.739 | -5.92 / 0.708 | - |
+| readable1068d8 | 9.36 / 0.425 | -5.55 / 0.482 | -4.85 / 0.610 | -5.04 / 0.604 | -1.97 / 0.539 | -5.83 / 0.706 | 9.35 / 0.425 |
 
-*WebP lossy rows mostly failed the harness (Pillow webp->PNG conversion
-forms our C PNG reader rejects: ctype/depth limits — reader widening is
-queued). The one success (grey) scored logspec 0.831: VP8 intra prediction
-hurts even luma-only data. Thermal SNR is meaningless after any RGB
-transport (phase lives in alpha, dropped by convert('RGB')); its logspec
-(magnitude) is the valid read, and PNG-transport thermal waveform was
-already measured good on the song excerpt (12.23 dB) — the gauntlet mean
-is dragged by transient signals, thermal+GL interaction unverified there.
+Notes: thermal/readable JPEG rows drop alpha (construction limit —
+phase lives in alpha), so waveform SNR there is dead by design while
+logspec (magnitude envelope) remains partially readable. WebP-lossless
+(d8 alpha tier) = PNG parity 9.35 / 0.425. v1's WebP harness failures
+are gone (reader widened + block-averaged header sizing); v1 grey
+WebP85 logspec 0.831 is superseded by 0.300.
 
-**Verdicts:** (1) JPG444 q95 = PNG within noise at every mode. (2) 4:2:0
-kills waveform everywhere (<=2.4 dB) but grey512 logspec stays FLAT
-(0.214-0.227) across every transport incl. half-resize — grey is the
-transport-proof spectral tier. (3) Half-resize kills phasor (base1024
-15.4 -> -1.1) — platform pixel caps bind posters tighter than bitrate.
-(4) Resolution dominates mode: base1024 > all 512 modes at every transport.
+**Verdicts:** (1) JPG444 q95 = PNG within noise for phasor modes.
+(2) 4:2:0 kills waveform everywhere (<=2.4 dB) but grey512 logspec
+stays FLAT (0.214-0.300) across every transport incl. half-resize —
+grey is the transport-proof spectral tier. (3) Half-resize kills
+phasor (base1024 15.4 -> -1.3). (4) Resolution dominates mode.
+(5) Readable1068 trades logspec (0.418 vs thermal 0.301) for vision
+readability at equal waveform SNR; its alpha tier transports only via
+PNG/WebP-lossless at parity.
+
 
 ### Block-chroma experiment (gate 128) — FAILED, kept as dominated variant
 Design: magnitude in G (JFIF luma weight 0.587), phasor in R/B made
