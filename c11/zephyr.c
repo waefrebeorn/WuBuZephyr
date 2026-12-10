@@ -427,6 +427,31 @@ static void hsv2rgb(float h, float s, float v, float *r, float *g, float *b)
     *r = rr + m; *g = gg + m; *b = bb + m;
 }
 
+/* plasma-like perceptual thermal ramp (6 anchors, RGB lerp). Perceptually
+   ordered magnitude identity: dark purple -> magenta -> orange -> yellow. */
+static const float ZY_PLASMA[6][3] = {
+    {0.051f, 0.031f, 0.529f}, {0.494f, 0.012f, 0.659f}, {0.798f, 0.280f, 0.469f},
+    {0.929f, 0.475f, 0.325f}, {0.988f, 0.761f, 0.353f}, {0.941f, 0.976f, 0.129f}};
+static void plasma_rgb(float x, float *r, float *g, float *b)
+{
+    x = clampf(x, 0.0f, 1.0f) * 5.0f;
+    int k = (int)x; if (k > 4) k = 4;
+    float f = x - (float)k;
+    *r = ZY_PLASMA[k][0] + (ZY_PLASMA[k + 1][0] - ZY_PLASMA[k][0]) * f;
+    *g = ZY_PLASMA[k][1] + (ZY_PLASMA[k + 1][1] - ZY_PLASMA[k][1]) * f;
+    *b = ZY_PLASMA[k][2] + (ZY_PLASMA[k + 1][2] - ZY_PLASMA[k][2]) * f;
+}
+static float plasma_invert(float r, float g, float b)
+{
+    float best = 0.0f, bd = 1e30f;
+    for (int i = 0; i <= 256; ++i) {
+        float lr, lg, lb; plasma_rgb((float)i / 256.0f, &lr, &lg, &lb);
+        float d = (r - lr) * (r - lr) + (g - lg) * (g - lg) + (b - lb) * (b - lb);
+        if (d < bd) { bd = d; best = (float)i / 256.0f; }
+    }
+    return best;
+}
+
 /* v2 header strip: self-describing params. 16px blocks across the top.
  * byte values: [0]='Z' [1]='H' [2]=version [3]=res/16 lo [4]=res/16 hi
  * [5]=sr/1000 [6]=n_fft/256 [7]=duration [8]=bands [9]=flags(legacy|gl<<4) */
@@ -446,7 +471,7 @@ static void header_write(uint16_t *rgb, int w, int nch, float maxv, const Zephyr
     vals[6] = (uint16_t)((p->n_fft / 256) * sc + 0.5f);
     vals[7] = (uint16_t)(p->duration_secs * sc + 0.5f);
     vals[8] = (uint16_t)(nbands * sc + 0.5f);
-    vals[9] = (uint16_t)(((p->legacy ? 1 : 0) | ((p->gate_mode & 16) ? 2 : 0) | ((p->gl_iters > 15 ? 15 : p->gl_iters) << 4)) * sc + 0.5f);
+    vals[9] = (uint16_t)(((p->legacy ? 1 : 0) | ((p->gate_mode & 16) ? 2 : 0) | ((p->gate_mode & 32) ? 8 : 0) | ((p->gl_iters > 15 ? 15 : p->gl_iters) << 4)) * sc + 0.5f);
     vals[10] = (uint16_t)(((p->depth == 16 ? 1 : 0) | (p->pred ? 2 : 0) |
                            ((p->alpha_mode & 1) ? 4 : 0) | (p->channels >= 4 ? 8 : 0) |
                            ((p->gate_mode & 1) ? 16 : 0) | ((p->gate_mode & 2) ? 32 : 0) |
@@ -498,7 +523,7 @@ static int header_read(const uint16_t *rgb, int w, int nch, float maxv, ZephyrPa
         p->pred = (f2 & 2) ? 1 : 0;
         p->alpha_mode = (f2 & 4) ? 1 : 0;
         p->channels = (f2 & 8) ? 4 : 3;
-        p->gate_mode = ((f2 & 16) ? 1 : 0) | ((f2 & 32) ? 2 : 0) | ((f2 & 64) ? 4 : 0) | ((f2 & 128) ? 8 : 0) | ((vals[9] & 2) ? 16 : 0);
+        p->gate_mode = ((f2 & 16) ? 1 : 0) | ((f2 & 32) ? 2 : 0) | ((f2 & 64) ? 4 : 0) | ((f2 & 128) ? 8 : 0) | ((vals[9] & 2) ? 16 : 0) | ((vals[9] & 8) ? 32 : 0);
     }
     return 1;
 }
@@ -681,9 +706,20 @@ static int encode_core(const ZephyrParams *p_in, const float *samples, size_t n,
                         : clampf((db + ZY_DB_RANGE) / ZY_DB_RANGE, 0.0f, 1.0f);
                     float rn = (p.gate_mode & 1) ? sqrtf(dbn) : dbn; /* gamma-balanced R: codec visual balance */
                     float gg = (p.gate_mode & 2) ? clampf((db + 100.0f) / 40.0f, 0.0f, 1.0f) : 1.0f;
+                    if ((p.gate_mode & 32) && nch == 4) {
+                        /* thermal identity: RGB = plasma(dbn), A = phase angle */
+                        float tr, tg, tb;
+                        plasma_rgb(dbn, &tr, &tg, &tb);
+                        px[0] = (uint16_t)(tr * maxv + 0.5f);
+                        px[1] = (uint16_t)(tg * maxv + 0.5f);
+                        px[2] = (uint16_t)(tb * maxv + 0.5f);
+                        float ang = atan2f(s, co); /* [-pi, pi] */
+                        px[3] = (uint16_t)(clampf((ang + 3.14159265f) / 6.28318530f, 0.0f, 1.0f) * maxv + 0.5f);
+                    } else {
                     px[0] = (uint16_t)(rn * maxv + 0.5f);
                     px[1] = (uint16_t)(clampf(gg * (s * 0.5f + 0.5f), 0.0f, 1.0f) * maxv + 0.5f);
                     px[2] = (uint16_t)(clampf(gg * (co * 0.5f + 0.5f), 0.0f, 1.0f) * maxv + 0.5f);
+                    }
                     if (nch == 4) {
                         float resid = 1.0f;
                         if (p.alpha_mode && p.depth == 8) {
@@ -928,7 +964,7 @@ static int decode_core(const ZephyrParams *p_in, const uint16_t *rgb, float *sam
                         (float)rgb[((size_t)(y0 + r) * p.res + ZY_SIDE_W + t) * nch + c] / maxv;
         }
         float *imgp3 = NULL;
-        if (!p.legacy && p.alpha_mode && nch == 4 && p.depth == 8) {
+        if (!p.legacy && nch == 4 && ((p.alpha_mode && p.depth == 8) || (p.gate_mode & 32))) {
             imgp3 = (float *)xmalloc(sizeof(float) * (size_t)bh * (size_t)feat_w);
             if (imgp3)
                 for (int r = 0; r < bh; ++r)
@@ -962,12 +998,19 @@ static int decode_core(const ZephyrParams *p_in, const uint16_t *rgb, float *sam
                 for (int tt = 0; tt < feat_w; ++tt) {
                     size_t ii = (size_t)r * feat_w + tt;
                     float dbn = clampf(imgp[0][ii], 0.0f, 1.0f);
+                    float therm_s = 0.0f, therm_c = 1.0f; int therm_on = 0;
+                    if ((p.gate_mode & 32) && imgp3) {
+                        dbn = plasma_invert(imgp[0][ii], imgp[1][ii], imgp[2][ii]);
+                        float ang = imgp3[ii] * 6.28318530f - 3.14159265f;
+                        therm_s = sinf(ang); therm_c = cosf(ang); therm_on = 1;
+                    }
                     if (p.gate_mode & 1) dbn = dbn * dbn; /* gamma inverse */
-                    if (imgp3) dbn = clampf(dbn + (imgp3[ii] - 0.5f) / 255.0f, 0.0f, 1.0f);
+                    if (imgp3 && !(p.gate_mode & 32)) dbn = clampf(dbn + (imgp3[ii] - 0.5f) / 255.0f, 0.0f, 1.0f);
                     if (p.gate_mode & 4) dbn = clampf(dbn * (100.0f / ZY_DB_RANGE) + basin_off[k], 0.0f, 1.0f); /* basin-norm inverse: 100 dB window under basin peak */
                     float m = powf(10.0f, (dbn * ZY_DB_RANGE - ZY_DB_RANGE) / 20.0f);
                     float s, co;
-                    if (p.gate_mode & 2) {
+                    if (therm_on) { s = therm_s; co = therm_c; }
+                    else if (p.gate_mode & 2) {
                         float dbv = dbn * ZY_DB_RANGE - ZY_DB_RANGE; /* effective global dB (post basin-offset) */
                         float g2 = clampf((dbv + 100.0f) / 40.0f, 0.0f, 1.0f);
                         if (g2 > 1e-3f) {

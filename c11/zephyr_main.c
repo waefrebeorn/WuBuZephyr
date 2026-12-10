@@ -730,6 +730,102 @@ static int poster_sidecar_val(const char *txt, const char *key)
     return q ? atoi(q + 1) : 0;
 }
 
+
+/* ---- quat-vision: smoothed quaternion-direction identity render ---- */
+static int do_quat_vision(const char *in_png, const char *out_png)
+{
+    uint16_t *img; int W, H, nch, depth;
+    if (zephyr_png_read_gen(in_png, &img, &W, &H, &nch, &depth)) { fprintf(stderr, "cannot read %s\n", in_png); return 1; }
+    if (nch != 4 || depth != 16) { fprintf(stderr, "quat-vision needs RGBA16 quat tile\n"); free(img); return 1; }
+    size_t N = (size_t)W * (size_t)H;
+    float *pl[4];
+    for (int c = 0; c < 4; ++c) {
+        pl[c] = (float *)malloc(sizeof(float) * N);
+        if (!pl[c]) { fprintf(stderr, "oom\n"); for (int j = 0; j < c; ++j) free(pl[j]); free(img); return 1; }
+    }
+    for (size_t i = 0; i < N; ++i)
+        for (int c = 0; c < 4; ++c) pl[c][i] = (float)img[i * 4 + c] / 65535.0f * 2.0f - 1.0f;
+    free(img);
+    /* magnitude-weighted box blur (3 passes, r=2, separable) of vector part */
+    float *mag = (float *)malloc(sizeof(float) * N);
+    float *acc[3];
+    for (int c = 0; c < 3; ++c) acc[c] = (float *)malloc(sizeof(float) * N);
+    if (!mag || !acc[0] || !acc[1] || !acc[2]) { fprintf(stderr, "oom\n"); return 1; }
+    for (size_t i = 0; i < N; ++i) {
+        float s2 = 0.0f;
+        for (int c = 0; c < 4; ++c) s2 += pl[c][i] * pl[c][i];
+        mag[i] = sqrtf(s2) + 1e-9f;
+    }
+    for (int c = 0; c < 3; ++c)
+        for (size_t i = 0; i < N; ++i) acc[c][i] = pl[c + 1][i] * mag[i];
+    free(pl[0]); free(pl[1]); free(pl[2]); free(pl[3]);
+    /* separable box blur, in place per pass via temp row/col buffers */
+    {
+        const int R = 2;
+        float *tmp = (float *)malloc(sizeof(float) * N);
+        float **planes[4]; (void)planes;
+        float *all[4] = { acc[0], acc[1], acc[2], mag };
+        for (int pass = 0; pass < 3; ++pass)
+            for (int pi = 0; pi < 4; ++pi) {
+                float *a = all[pi];
+                for (int y = 0; y < H; ++y) { /* horizontal */
+                    float run = 0.0f;
+                    for (int x = -R; x <= R; ++x) { int xx = x < 0 ? 0 : (x >= W ? W - 1 : x); run += a[(size_t)y * W + xx]; }
+                    for (int x = 0; x < W; ++x) {
+                        tmp[(size_t)y * W + x] = run / (float)(2 * R + 1);
+                        int xa = x - R < 0 ? 0 : x - R, xb = x + R + 1 >= W ? W - 1 : x + R + 1;
+                        run += a[(size_t)y * W + xb] - a[(size_t)y * W + xa];
+                    }
+                }
+                memcpy(a, tmp, sizeof(float) * N);
+                for (int x = 0; x < W; ++x) { /* vertical */
+                    float run = 0.0f;
+                    for (int y = -R; y <= R; ++y) { int yy = y < 0 ? 0 : (y >= H ? H - 1 : y); run += a[(size_t)yy * W + x]; }
+                    for (int y = 0; y < H; ++y) {
+                        tmp[(size_t)y * W + x] = run / (float)(2 * R + 1);
+                        int ya = y - R < 0 ? 0 : y - R, yb = y + R + 1 >= H ? H - 1 : y + R + 1;
+                        run += a[(size_t)yb * W + x] - a[(size_t)ya * W + x];
+                    }
+                }
+                memcpy(a, tmp, sizeof(float) * N);
+            }
+        free(tmp);
+    }
+    float mmax = 0.0f;
+    for (size_t i = 0; i < N; ++i) if (mag[i] > mmax) mmax = mag[i];
+    if (mmax <= 0) mmax = 1.0f;
+    uint16_t *out = (uint16_t *)malloc(sizeof(uint16_t) * N * 3);
+    if (!out) { fprintf(stderr, "oom\n"); return 1; }
+    for (size_t i = 0; i < N; ++i) {
+        float vx = acc[0][i] / (mag[i] + 1e-9f), vy = acc[1][i] / (mag[i] + 1e-9f), vz = acc[2][i] / (mag[i] + 1e-9f);
+        float vl = sqrtf(vx * vx + vy * vy + vz * vz);
+        float hue = atan2f(vz, vx) / 6.28318530f; if (hue < 0) hue += 1.0f;
+        float sat = vl > 1.0f ? 1.0f : vl;
+        float db = 20.0f * log10f(mag[i] / mmax + 1e-12f);
+        float val = db < -100.0f ? 0.0f : powf((db + 100.0f) / 100.0f, 0.7f);
+        float rr, gg, bb;
+        {   /* local HSV->RGB (zephyr.c hsv2rgb is static there) */
+            float hh = hue * 6.0f; int si = (int)hh % 6; float ff = hh - (int)hh;
+            float pp = val * (1.0f - sat), qq = val * (1.0f - ff * sat), tt = val * (1.0f - (1.0f - ff) * sat);
+            switch (si) {
+            case 0: rr = val; gg = tt; bb = pp; break;
+            case 1: rr = qq; gg = val; bb = pp; break;
+            case 2: rr = pp; gg = val; bb = tt; break;
+            case 3: rr = pp; gg = qq; bb = val; break;
+            case 4: rr = tt; gg = pp; bb = val; break;
+            default: rr = val; gg = pp; bb = qq; break;
+            }
+        }
+        out[i * 3 + 0] = (uint16_t)(rr * 255.0f); out[i * 3 + 1] = (uint16_t)(gg * 255.0f); out[i * 3 + 2] = (uint16_t)(bb * 255.0f);
+    }
+    free(mag); free(acc[0]); free(acc[1]); free(acc[2]);
+    int rc = zephyr_png_write_gen(out_png, out, W, H, 3, 8);
+    free(out);
+    if (rc) { fprintf(stderr, "cannot write %s\n", out_png); return 1; }
+    printf("quat-vision -> %s (%dx%d)\n", out_png, W, H);
+    return 0;
+}
+
 static int do_poster_decode(const char *in_png, const char *out_wav, ZephyrParams *p)
 {
     char jpath[1024];
@@ -809,7 +905,8 @@ int main(int argc, char **argv)
             "  poster-decode in.png out.wav\n"
             "  gaad-shapes in.wav out.png --poster 2048 --res 512\n"
             "  quat-encode in.wav out.png [--res N] [--dur 4]\n"
-            "  quat-decode in.png out.wav\n");
+            "  quat-decode in.png out.wav\n"
+            "  quat-vision in.png out.png\n");
         return 2;
     }
     ZephyrParams p; zephyr_default_params(&p);
@@ -827,7 +924,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--rgba")) p.channels = 4;
         else if (!strcmp(argv[i], "--alpha-resid")) { p.alpha_mode = 1; p.channels = 4; }
         else if (!strcmp(argv[i], "--pred")) p.pred = 1;
-        else if (!strcmp(argv[i], "--gate") && i + 1 < argc) p.gate_mode = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--gate") && i + 1 < argc) { p.gate_mode = atoi(argv[++i]); if (p.gate_mode & 32) p.channels = 4; }
         else if (!in) in = argv[i];
         else if (!out) out = argv[i];
     }
@@ -841,6 +938,7 @@ int main(int argc, char **argv)
     if (!strcmp(cmd, "gaad-shapes")) return do_gaad_shapes_encode(in, out, &p, poster_px);
     if (!strcmp(cmd, "quat-encode")) return do_quat_encode(in, out, &p);
     if (!strcmp(cmd, "quat-decode")) return do_quat_decode(in, out, &p);
+    if (!strcmp(cmd, "quat-vision")) return do_quat_vision(in, out);
     fprintf(stderr, "unknown command %s\n", cmd);
     return 2;
 }
