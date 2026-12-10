@@ -1070,6 +1070,20 @@ static int do_gaad_decode(const char *poster_png, const char *out_wav, int gl_it
         fprintf(stderr, "cannot read %s\n", poster_png); free(txt); return 1;
     }
     float maxv = pdepth == 16 ? 65535.0f : 255.0f;
+    /* platform-resized posters (e.g. X feed 1600px): scale sidecar rects
+       by actual/canvas ratio so composite decode survives downscale */
+    float rect_sx = 1.0f, rect_sy = 1.0f;
+    {
+        const char *ck = strstr(txt, "\"canvas\": [");
+        int cw = 0, chh = 0;
+        if (ck && sscanf(ck + strlen("\"canvas\": ["), "%d, %d]", &cw, &chh) == 2 && cw > 0 && chh > 0) {
+            rect_sx = (float)pw / (float)cw;
+            rect_sy = (float)ph / (float)chh;
+            if (rect_sx != 1.0f || rect_sy != 1.0f)
+                fprintf(stderr, "gaad-decode: poster %dx%d vs canvas %dx%d, rect scale %.4f x %.4f\n",
+                        pw, ph, cw, chh, rect_sx, rect_sy);
+        }
+    }
     float *all = NULL; size_t alln = 0, allcap = 0;
     int ntiles = 0, nfail = 0;
     const char *cur = txt;
@@ -1084,8 +1098,13 @@ static int do_gaad_decode(const char *poster_png, const char *out_wav, int gl_it
         if (!rk || (size_t)(rk - cur) > olen ||
             sscanf(rk + strlen("\"rect\": ["), "%d, %d, %d, %d]", &rx, &ry, &rw, &rh) != 4 ||
             !side_int(cur, olen, "\"res\": ", &res)) { cur = end + 1; continue; }
-        if (rx < 0 || ry < 0 || rw <= 0 || rh <= 0 || res <= 0 ||
-            rx + rw > pw || ry + rh > ph) { cur = end + 1; continue; }
+        if (rx < 0 || ry < 0 || rw <= 0 || rh <= 0 || res <= 0) { cur = end + 1; continue; }
+        rx = (int)((float)rx * rect_sx + 0.5f); ry = (int)((float)ry * rect_sy + 0.5f);
+        rw = (int)((float)rw * rect_sx + 0.5f); rh = (int)((float)rh * rect_sy + 0.5f);
+        if (rw < 1) rw = 1; if (rh < 1) rh = 1;
+        if (rx + rw > pw) rw = pw - rx;
+        if (ry + rh > ph) rh = ph - ry;
+        if (rw <= 0 || rh <= 0) { cur = end + 1; continue; }
         uint16_t *tile = (uint16_t *)malloc(sizeof(uint16_t) * (size_t)res * res * (size_t)pnch);
         if (!tile) break;
         /* bilinear upsample: nearest resampling corrupts the block-averaged
