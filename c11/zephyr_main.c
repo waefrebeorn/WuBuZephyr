@@ -645,7 +645,7 @@ static void hilbert_d2xy(int n, int d, int *x, int *y)
     }
 }
 
-static int do_gaad_shapes_encode(const char *in_wav, const char *out_png, ZephyrParams *p, int poster, int poster_h, int golden_time, int layout_hilbert)
+static int do_gaad_shapes_encode(const char *in_wav, const char *out_png, ZephyrParams *p, int poster, int poster_h, int golden_time, int layout_hilbert, int mixed_res)
 {
     float *ch; int nch, sr; size_t frames;
     if (zephyr_wav_read(in_wav, &ch, &nch, &sr, &frames)) { fprintf(stderr, "cannot read %s\n", in_wav); return 1; }
@@ -735,6 +735,17 @@ static int do_gaad_shapes_encode(const char *in_wav, const char *out_png, Zephyr
         size_t segf = (size_t)sr * (size_t)dsec;
         if (cursor >= frames) break;
         ZephyrParams tp = *p; tp.duration_secs = dsec;
+        /* mixed-res: tile resolution matched to leaf display size.
+           Floor is 512: the ZH header layout (basin-peak blocks to x~352,
+           finders to x~392) overflows smaller tiles -- measured res256
+           gate1068 decode corr 0.0084. Exact files stay decodable. */
+        int lres = T;
+        if (mixed_res) {
+            int mn = lv[i].w < lv[i].h ? lv[i].w : lv[i].h;
+            lres = mn >= 512 ? 1024 : 512;
+            if (lres > T) lres = T;
+            tp.res = lres;
+        }
         /* per-tile exact file */
         char tpath[1024];
         {
@@ -751,16 +762,16 @@ static int do_gaad_shapes_encode(const char *in_wav, const char *out_png, Zephyr
             if (zephyr_encode_gen(&tp, segbuf, segf, tile)) { free(segbuf); tile_ok = 0; break; }
             free(segbuf);
             if (c == 0) {
-                if (zephyr_png_write_gen(tpath, tile, T, T, nch_out, tp.depth == 16 ? 16 : 8)) tile_ok = 0;
+                if (zephyr_png_write_gen(tpath, tile, lres, lres, nch_out, tp.depth == 16 ? 16 : 8)) tile_ok = 0;
             }
             /* blit tile (nearest) into leaf rect of composite */
             if (c < nch) {
                 int lx = lv[i].x, ly = lv[i].y, lw = lv[i].w, lh = lv[i].h;
                 for (int yy = 0; yy < lh; ++yy) {
-                    int ty = yy * T / lh;
+                    int ty = yy * lres / lh;
                     for (int xx = 0; xx < lw; ++xx) {
-                        int tx = xx * T / lw;
-                        const uint16_t *spx = tile + ((size_t)ty * T + tx) * (size_t)nch_out;
+                        int tx = xx * lres / lw;
+                        const uint16_t *spx = tile + ((size_t)ty * lres + tx) * (size_t)nch_out;
                         uint16_t *dpx = canvas + ((size_t)(ly + yy) * (size_t)poster + (lx + xx)) * (size_t)nch_out;
                         for (int cc = 0; cc < nch_out; ++cc) dpx[cc] = spx[cc];
                     }
@@ -769,8 +780,8 @@ static int do_gaad_shapes_encode(const char *in_wav, const char *out_png, Zephyr
         }
         if (jf && tile_ok) {
             const char *bn = strrchr(tpath, '/'); bn = bn ? bn + 1 : tpath;
-            fprintf(jf, "    {\"i\": %d, \"rect\": [%d, %d, %d, %d], \"start_s\": %.3f, \"dur_s\": %d, \"file\": \"%s\"}%s\n",
-                    i, lv[i].x, lv[i].y, lv[i].w, lv[i].h, (double)cursor / sr, dsec, bn,
+            fprintf(jf, "    {\"i\": %d, \"rect\": [%d, %d, %d, %d], \"start_s\": %.3f, \"dur_s\": %d, \"res\": %d, \"file\": \"%s\"}%s\n",
+                    i, lv[i].x, lv[i].y, lv[i].w, lv[i].h, (double)cursor / sr, dsec, lres, bn,
                     (i + 1 < nlv && cursor + segf < frames) ? "," : "");
         }
         cursor += segf;
@@ -1056,7 +1067,7 @@ int main(int argc, char **argv)
         return 2;
     }
     ZephyrParams p; zephyr_default_params(&p);
-    int poster_px = 2048, poster_h = 2048, golden_time = 0, layout_hilbert = 0;
+    int poster_px = 2048, poster_h = 2048, golden_time = 0, layout_hilbert = 0, mixed_res = 0;
     const char *cmd = argv[1];
     if (!strcmp(cmd, "test")) return do_test();
     const char *in = NULL, *out = NULL;
@@ -1074,6 +1085,7 @@ int main(int argc, char **argv)
         }
         else if (!strcmp(argv[i], "--golden-time")) golden_time = 1;
         else if (!strcmp(argv[i], "--hilbert")) layout_hilbert = 1;
+        else if (!strcmp(argv[i], "--mixed-res")) mixed_res = 1;
         else if (!strcmp(argv[i], "--depth16")) p.depth = 16;
         else if (!strcmp(argv[i], "--rgba")) p.channels = 4;
         else if (!strcmp(argv[i], "--alpha-resid")) { p.alpha_mode = 1; p.channels = 4; }
@@ -1089,7 +1101,7 @@ int main(int argc, char **argv)
     if (!strcmp(cmd, "atmos-decode")) return do_atmos_decode(in, out, &p);
     if (!strcmp(cmd, "poster-encode")) return do_poster_encode(in, out, &p, poster_px);
     if (!strcmp(cmd, "poster-decode")) return do_poster_decode(in, out, &p);
-    if (!strcmp(cmd, "gaad-shapes")) return do_gaad_shapes_encode(in, out, &p, poster_px, poster_h, golden_time, layout_hilbert);
+    if (!strcmp(cmd, "gaad-shapes")) return do_gaad_shapes_encode(in, out, &p, poster_px, poster_h, golden_time, layout_hilbert, mixed_res);
     if (!strcmp(cmd, "quat-encode")) return do_quat_encode(in, out, &p);
     if (!strcmp(cmd, "quat-decode")) return do_quat_decode(in, out, &p);
     if (!strcmp(cmd, "quat-vision")) return do_quat_vision(in, out);
