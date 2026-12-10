@@ -5,6 +5,7 @@
 #include "zephyr.h"
 
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -413,6 +414,8 @@ static void chroma_fill(const Spec *sp, const ZephyrParams *p, float *chroma /*1
 }
 
 /* tiny HSV->RGB for the chroma/profile bars (visual variety, no data cost) */
+static int zy_cmp_f(const void *a, const void *b) { float x = *(const float *)a, y = *(const float *)b; return (x > y) - (x < y); }
+
 static void hsv2rgb(float h, float s, float v, float *r, float *g, float *b)
 {
     float c = v * s, x = c * (1.0f - fabsf(fmodf(h * 6.0f, 2.0f) - 1.0f)), m = v - c;
@@ -1013,6 +1016,84 @@ static int encode_core(const ZephyrParams *p_in, const float *samples, size_t n,
                 }
                 free(cnum); free(cden);
             } else { free(cnum); free(cden); }
+        }
+        /* onset spikes: per-frame spectral flux (sum of positive log-mag
+           differences, ISMIR ODF standard) as white bars over the warmth
+           strip (viz only). Thresholded at 15% of max so steady tones stay
+           clean; ticks painted after remain visible on top. */
+        {
+            float *flux = (float *)xmalloc(sizeof(float) * (size_t)(frames > 0 ? frames : 1));
+            if (flux) {
+                float fmax = 0.0f;
+                for (int f = 0; f < frames; ++f) {
+                    float acc = 0.0f;
+                    if (f > 0) {
+                        float fm1 = 0.0f, fm0 = 0.0f;
+                        for (int b = 1; b < bins; ++b) {
+                            float m1 = sp.mag[(size_t)b * frames + f];
+                            float m0 = sp.mag[(size_t)b * frames + f - 1];
+                            if (m1 > fm1) fm1 = m1;
+                            if (m0 > fm0) fm0 = m0;
+                        }
+                        /* masked log flux: near-empty bins oscillate wildly in
+                           log domain (negative-image interference) and were
+                           measured to bury true attacks (baseline ~208 vs
+                           burst ~440). Only bins within 50 dB of the frame
+                           peak on either frame contribute. */
+                        float th1 = fm1 * 0.003f, th0 = fm0 * 0.003f;
+                        for (int b = 1; b < bins; ++b) {
+                            float m1 = sp.mag[(size_t)b * frames + f];
+                            float m0 = sp.mag[(size_t)b * frames + f - 1];
+                            if (m1 < th1 || m0 < th0) continue;
+                            if (m1 > m0) acc += logf(m1 + 1e-9f) - logf(m0 + 1e-9f);
+                        }
+                    }
+                    flux[f] = acc;
+                    if (acc > fmax) fmax = acc;
+                }
+                /* local-adaptive threshold: draw frame f iff it is a local
+                   max (within +-2) and flux exceeds max(18% of interior peak,
+                   1.8x local median over +-16 frames). Global-median scaling
+                   was measured to reject true bursts on pad signals (burst/
+                   leakage ratio only ~2.1 with 1025-bin log flux). */
+                float fpeak = 0.0f;
+                for (int f = 2; f + 2 < frames; ++f) if (flux[f] > fpeak) fpeak = flux[f];
+                if (getenv("ZY_DEBUG_FLUX")) {
+                    fprintf(stderr, "FLUX fmax=%.3f fpeak=%.3f frames=%d top:", fmax, fpeak, frames);
+                    for (int k = 0; k < 12; ++k) {
+                        int bi = -1; float bv = -1.0f;
+                        for (int f = 2; f + 2 < frames; ++f) if (flux[f] > bv) { bv = flux[f]; bi = f; }
+                        if (bi < 0) break;
+                        fprintf(stderr, " %d:%.0f", bi, bv);
+                        flux[bi] = -1.0f;
+                    }
+                    fprintf(stderr, "\n");
+                }
+                int ytop = p.res - chroma_h, ybot = p.res - 6;
+                if (fmax > 0 && ybot > ytop + 2) {
+                    for (int f = 2; f + 2 < frames && f < feat_w; ++f) {
+                        float h01 = fpeak > 0 ? flux[f] / fpeak : 0.0f;
+                        if (flux[f] < 0.18f * fpeak) continue;
+                        {
+                            float wloc[33]; int nw = 0;
+                            for (int g = f - 16; g <= f + 16; ++g)
+                                if (g >= 0 && g < frames) wloc[nw++] = flux[g];
+                            qsort(wloc, (size_t)nw, sizeof(float), zy_cmp_f);
+                            if (flux[f] < 1.8f * wloc[nw / 2]) continue;
+                        }
+                        if (f > 0 && flux[f] < flux[f - 1]) continue;
+                        if (f + 1 < frames && flux[f] < flux[f + 1]) continue;
+                        int hh = 1 + (int)(h01 * 0.9f * (float)(ybot - ytop));
+                        if (hh > ybot - ytop) hh = ybot - ytop;
+                        for (int yy = ytop; yy < ytop + hh; ++yy) {
+                            uint16_t *q = rgb_out + ((size_t)yy * p.res + ZY_SIDE_W + f) * nch;
+                            q[0] = q[1] = q[2] = (uint16_t)maxv;
+                            if (nch == 4) q[3] = (uint16_t)maxv;
+                        }
+                    }
+                }
+                free(flux);
+            }
         }
         for (int tsec = 0; tsec * p.sample_rate < (int)n; ++tsec) {
             int col = ZY_SIDE_W + (int)((double)tsec * p.sample_rate /
