@@ -75,6 +75,62 @@ static float zy_wrap_pi(float a)
  * Downscale uses exact area averaging (matches skimage resize anti_aliasing
  * closely enough for a codec whose decoder uses the symmetric operation);
  * upscale uses bilinear. The pair is consistent: decode(encode(x)) is stable. */
+/* Hilbert-fold tier (gate 4096): feature-plane cells reordered by
+   Hilbert curve rank (cell-level, exact bijection via sort). Encode:
+   dst[d] = src[perm[d]]; decode inverts. Locality: curve-adjacent cells
+   become row-adjacent (JPEG/DCT friendly, art tier). */
+static unsigned zy_hilbert_xy2d(int n, int x, int y)
+{
+    unsigned d = 0;
+    for (int s = n / 2; s > 0; s /= 2) {
+        int rx = (x & s) ? 1 : 0, ry = (y & s) ? 1 : 0;
+        d += (unsigned)(s * s) * (unsigned)((rx * 3) ^ ry);
+        if (!ry) {
+            if (rx) { x = s - 1 - x; y = s - 1 - y; }
+            int tmp = x; x = y; y = tmp;
+        }
+    }
+    return d;
+}
+
+static int zy_cmp_u64(const void *a, const void *b)
+{
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return x < y ? -1 : x > y ? 1 : 0;
+}
+
+static int *zy_hilbert_perm(int bh, int feat_w)
+{
+    size_t n = (size_t)bh * (size_t)feat_w;
+    uint64_t *keys = (uint64_t *)malloc(sizeof(uint64_t) * n);
+    int *perm = (int *)malloc(sizeof(int) * n);
+    if (!keys || !perm) { free(keys); free(perm); return NULL; }
+    int S = 1;
+    while (S < feat_w || S < bh) S *= 2;
+    for (int r = 0; r < bh; ++r)
+        for (int tt = 0; tt < feat_w; ++tt) {
+            uint64_t d = zy_hilbert_xy2d(S, tt, r);
+            keys[(size_t)r * feat_w + tt] = (d << 32) | (uint32_t)((size_t)r * feat_w + tt);
+        }
+    qsort(keys, n, sizeof(uint64_t), zy_cmp_u64);
+    for (size_t i = 0; i < n; ++i) perm[i] = (int)(keys[i] & 0xffffffffu);
+    free(keys);
+    return perm;
+}
+
+static void zy_perm_apply(float *plane, const int *perm, size_t n, int inverse)
+{
+    float *tmp = (float *)malloc(sizeof(float) * n);
+    if (!tmp) return;
+    if (!inverse) {
+        for (size_t i = 0; i < n; ++i) tmp[i] = plane[perm[i]];
+    } else {
+        for (size_t i = 0; i < n; ++i) tmp[perm[i]] = plane[i];
+    }
+    memcpy(plane, tmp, sizeof(float) * n);
+    free(tmp);
+}
+
 static void resize2d(const float *src, int rs, int cs, float *dst, int rd, int cd)
 {
     float *tmp = (float *)xmalloc(sizeof(float) * (size_t)rs * (size_t)cd);
@@ -572,7 +628,7 @@ static void header_write(uint16_t *rgb, int w, int nch, float maxv, const Zephyr
         for (int yy = 0; yy < ZY_HEADER_H; ++yy)
             for (int xx = 0; xx < 16; ++xx) {
                 uint16_t *px = rgb + ((size_t)yy * w + 30 * 16 + xx) * (size_t)nch;
-                int miscv = ((p->gate_mode & 128) ? 128 : 0) | ((p->gate_mode & 256) ? 64 : 0) | ((p->gate_mode & 512) ? 32 : 0) | ((p->gate_mode & 2048) ? 16 : 0) | ((p->gate_mode & 1024) ? 5 : 0); /* bit4=cividis; low nibble: basin window code (5=50dB) */
+                int miscv = ((p->gate_mode & 128) ? 128 : 0) | ((p->gate_mode & 256) ? 64 : 0) | ((p->gate_mode & 512) ? 32 : 0) | ((p->gate_mode & 2048) ? 16 : 0) | ((p->gate_mode & 4096) ? 2 : 0) | ((p->gate_mode & 1024) ? 5 : 0); /* bit4=cividis bit1=hilbert-fold; low nibble: basin window code (5=50dB) */
                 uint16_t mv = (uint16_t)(miscv * sc + 0.5f);
                 px[0] = px[1] = px[2] = mv;
             }
@@ -620,7 +676,7 @@ static int header_read(const uint16_t *rgb, int w, int nch, float maxv, ZephyrPa
         p->pred = (f2 & 2) ? 1 : 0;
         p->alpha_mode = (f2 & 4) ? 1 : 0;
         p->channels = (f2 & 8) ? 4 : 3;
-        p->gate_mode = ((f2 & 16) ? 1 : 0) | ((f2 & 32) ? 2 : 0) | ((f2 & 64) ? 4 : 0) | ((f2 & 128) ? 8 : 0) | ((vals[9] & 2) ? 16 : 0) | ((vals[9] & 8) ? 32 : 0) | ((vals[9] & 4) ? 64 : 0) | ((misc31 & 128) ? 128 : 0) | ((misc31 & 64) ? 256 : 0) | ((misc31 & 32) ? 512 : 0) | (((misc31 & 15) == 5) ? 1024 : 0) | ((misc31 & 16) ? 2048 : 0);
+        p->gate_mode = ((f2 & 16) ? 1 : 0) | ((f2 & 32) ? 2 : 0) | ((f2 & 64) ? 4 : 0) | ((f2 & 128) ? 8 : 0) | ((vals[9] & 2) ? 16 : 0) | ((vals[9] & 8) ? 32 : 0) | ((vals[9] & 4) ? 64 : 0) | ((misc31 & 128) ? 128 : 0) | ((misc31 & 64) ? 256 : 0) | ((misc31 & 32) ? 512 : 0) | ((misc31 & 4) ? 1024 : 0) | ((misc31 & 16) ? 2048 : 0) | ((misc31 & 2) ? 4096 : 0);
     }
     return 1;
 }
@@ -793,6 +849,16 @@ static int encode_core(const ZephyrParams *p_in, const float *samples, size_t n,
                    stretching their noise floor to full scale */
                 if ((p.gate_mode & 1024) && pk < -60.0f) pk = -60.0f;
                 basin_peak_db[k] = pk;
+            }
+            if (p.gate_mode & 4096) {
+                int *perm = zy_hilbert_perm(bh, feat_w);
+                if (perm) {
+                    size_t fn = (size_t)bh * (size_t)feat_w;
+                    zy_perm_apply(dm, perm, fn, 0);
+                    zy_perm_apply(ds, perm, fn, 0);
+                    zy_perm_apply(dc, perm, fn, 0);
+                    free(perm);
+                }
             }
             for (int r = 0; r < bh; ++r)
                 for (int tt = 0; tt < feat_w; ++tt) {
@@ -1322,7 +1388,7 @@ static int decode_core(const ZephyrParams *p_in, const uint16_t *rgb, float *sam
             for (int xx = 0; xx < 16; ++xx)
                 sum30 += (float)rgb[((size_t)yy * p.res + 30 * 16 + xx) * (size_t)nch];
         int mv30 = (int)(sum30 / (ZY_HEADER_H * 16) / sc2 + 0.5f);
-        if ((mv30 & 15) == 5) basin_win_dec = 50.0f;
+        if (mv30 & 4) basin_win_dec = 50.0f; /* bit2 of nibble (old code 5 = 0101) */
     }
     if ((p.gate_mode & 4) && hdr_ok)
         for (int k = 0; k < nb && k < 16; ++k) {
@@ -1371,6 +1437,15 @@ static int decode_core(const ZephyrParams *p_in, const uint16_t *rgb, float *sam
                     for (int tt = 0; tt < feat_w; ++tt)
                         imgp3[(size_t)r * feat_w + tt] =
                             (float)rgb[((size_t)(y0 + r) * p.res + ZY_SIDE_W + tt) * nch + 3] / maxv;
+        }
+        if (p.gate_mode & 4096) {
+            int *perm = zy_hilbert_perm(bh, feat_w);
+            if (perm) {
+                size_t fn = (size_t)bh * (size_t)feat_w;
+                for (int c = 0; c < 3; ++c) zy_perm_apply(imgp[c], perm, fn, 1);
+                if (imgp3) zy_perm_apply(imgp3, perm, fn, 1);
+                free(perm);
+            }
         }
         if (p.legacy) {
             if (p.gate_mode & 16) { /* jpeg-safe: stored phasor is block-mean mush:
