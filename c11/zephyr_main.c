@@ -828,7 +828,7 @@ static int do_gaad_shapes_encode(const char *in_wav, const char *out_png, Zephyr
         int lres = T;
         if (mixed_res) {
             int mn = lv[i].w < lv[i].h ? lv[i].w : lv[i].h;
-            lres = mn >= 512 ? 1024 : 512;
+            lres = mn >= 512 ? 1024 : (mn >= 256 ? 512 : 256); /* compact header (row52) allows 256 tier */
             if (lres > T) lres = T;
             tp.res = lres;
         }
@@ -854,16 +854,18 @@ static int do_gaad_shapes_encode(const char *in_wav, const char *out_png, Zephyr
                     float mvw = tp.depth == 16 ? 65535.0f : 255.0f;
                     float scw = mvw / 255.0f;
                     float s8 = 0.0f;
-                    for (int yy = 0; yy < 16; ++yy) for (int xx = 0; xx < 16; ++xx)
-                        s8 += (float)tile[((size_t)yy * lres + 8 * 16 + xx) * (size_t)nch_out];
-                    int nb = (int)(s8 / 256.0f / scw + 0.5f);
+                    int hbw8 = lres >= 512 ? 16 : 8;
+                    for (int yy = 0; yy < 16; ++yy) for (int xx = 0; xx < hbw8; ++xx)
+                        s8 += (float)tile[((size_t)yy * lres + 8 * hbw8 + xx) * (size_t)nch_out];
+                    int nb = (int)(s8 / (16.0f * hbw8) / scw + 0.5f);
                     if (nb < 1) nb = 1; if (nb > 16) nb = 16;
                     npeaks = nb;
                     for (int k = 0; k < nb; ++k) {
                         float sum = 0.0f;
-                        for (int yy = 0; yy < 16; ++yy) for (int xx = 0; xx < 16; ++xx)
-                            sum += (float)tile[((size_t)yy * lres + (11 + k) * 16 + xx) * (size_t)nch_out];
-                        tile_peaks[k] = (int)(sum / 256.0f / scw + 0.5f);
+                        int hbw = lres >= 512 ? 16 : 8;
+                        for (int yy = 0; yy < 16; ++yy) for (int xx = 0; xx < hbw; ++xx)
+                            sum += (float)tile[((size_t)yy * lres + (11 + k) * hbw + xx) * (size_t)nch_out];
+                        tile_peaks[k] = (int)(sum / (16.0f * hbw) / scw + 0.5f);
                     }
                 }
             }
@@ -993,9 +995,10 @@ static int side_int(const char *obj, size_t len, const char *key, int *v)
 static void gaad_fill_block(uint16_t *tile, int res, int pnch, int blk, uint16_t v)
 {
     const int HH = 16;
+    const int hbw = res >= 512 ? 16 : 8;
     for (int yy = 0; yy < HH; ++yy)
-        for (int xx = 0; xx < 16; ++xx) {
-            uint16_t *px = tile + ((size_t)yy * res + blk * 16 + xx) * (size_t)pnch;
+        for (int xx = 0; xx < hbw; ++xx) {
+            uint16_t *px = tile + ((size_t)yy * res + blk * hbw + xx) * (size_t)pnch;
             px[0] = v; if (pnch > 1) px[1] = v; if (pnch > 2) px[2] = v;
         }
 }
@@ -1006,12 +1009,13 @@ static void gaad_repair_header(uint16_t *tile, int res, int pnch, float maxv, in
     const int HH = 16; /* ZY_HEADER_H in zephyr.c */
     float sc = maxv / 255.0f;
     int vals[11];
+    const int hbw = res >= 512 ? 16 : 8;
     for (int blk = 0; blk < 11; ++blk) {
         float sum = 0.0f;
         for (int yy = 0; yy < HH; ++yy)
-            for (int xx = 0; xx < 16; ++xx)
-                sum += (float)tile[((size_t)yy * res + blk * 16 + xx) * (size_t)pnch];
-        vals[blk] = (int)(sum / (HH * 16) / sc + 0.5f);
+            for (int xx = 0; xx < hbw; ++xx)
+                sum += (float)tile[((size_t)yy * res + blk * hbw + xx) * (size_t)pnch];
+        vals[blk] = (int)(sum / (HH * hbw) / sc + 0.5f);
     }
     vals[0] = 'Z'; vals[1] = 'H';
     if (vals[2] != 2 && vals[2] != 3) vals[2] = 3;
@@ -1035,7 +1039,7 @@ static void gaad_repair_header(uint16_t *tile, int res, int pnch, float maxv, in
         int miscv = ((gate & 128) ? 128 : 0) | ((gate & 256) ? 64 : 0) |
                     ((gate & 512) ? 32 : 0) | ((gate & 2048) ? 16 : 0) | ((gate & 8192) ? 8 : 0) |
                     ((gate & 4096) ? 2 : 0) | ((gate & 1024) ? 4 : 0); /* bit3=oklab bit2=basin50 bit1=hilbert */
-        gaad_fill_block(tile, res, pnch, 30, (uint16_t)(miscv * sc + 0.5f));
+        gaad_fill_block(tile, res, pnch, (res >= 512 ? 30 : 20), (uint16_t)(miscv * sc + 0.5f));
     }
 }
 

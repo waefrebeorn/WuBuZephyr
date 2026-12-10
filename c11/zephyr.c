@@ -643,6 +643,11 @@ static float cividis_invert(float r, float g, float b)
 /* v2 header strip: self-describing params. 16px blocks across the top.
  * byte values: [0]='Z' [1]='H' [2]=version [3]=res/16 lo [4]=res/16 hi
  * [5]=sr/1000 [6]=n_fft/256 [7]=duration [8]=bands [9]=flags(legacy|gl<<4) */
+/* header block width: 16px at res>=512 (legacy layout, byte-identical);
+   compact 8px below (basin blocks fit x<160, misc at block 20) */
+static int zy_hdr_bw(int res) { return res >= 512 ? 16 : 8; }
+static int zy_hdr_misc_blk(int res) { return res >= 512 ? 30 : 20; }
+
 static void header_write(uint16_t *rgb, int w, int nch, float maxv, const ZephyrParams *p, int nbands,
                          const float *basin_peaks_db)
 {
@@ -669,23 +674,26 @@ static void header_write(uint16_t *rgb, int w, int nch, float maxv, const Zephyr
             float pk = clampf((basin_peaks_db[k] + 140.0f) / 140.0f, 0.0f, 1.0f);
             vals[11 + k] = (uint16_t)(pk * 255.0f * sc + 0.5f);
         }
+    int hbw = zy_hdr_bw(w);
     for (int blk = 0; blk < nb2; ++blk)
         for (int yy = 0; yy < ZY_HEADER_H; ++yy)
-            for (int xx = 0; xx < 16; ++xx) {
-                uint16_t *px = rgb + ((size_t)yy * w + blk * 16 + xx) * (size_t)nch;
+            for (int xx = 0; xx < hbw; ++xx) {
+                uint16_t *px = rgb + ((size_t)yy * w + blk * hbw + xx) * (size_t)nch;
                 px[0] = vals[blk]; px[1] = vals[blk]; px[2] = vals[blk];
             }
     /* misc flags block 30 (res >= 512 only; block 31 collides with the right
        sidebar at res 512): value 255 if blockchroma (gate 128) else 0.
        Written unconditionally so decode never reads stale pixels. */
-    if (w >= 512)
+    if (w >= 256) {
+        int mblk = zy_hdr_misc_blk(w) * hbw;
         for (int yy = 0; yy < ZY_HEADER_H; ++yy)
-            for (int xx = 0; xx < 16; ++xx) {
-                uint16_t *px = rgb + ((size_t)yy * w + 30 * 16 + xx) * (size_t)nch;
+            for (int xx = 0; xx < hbw; ++xx) {
+                uint16_t *px = rgb + ((size_t)yy * w + mblk + xx) * (size_t)nch;
                 int miscv = ((p->gate_mode & 128) ? 128 : 0) | ((p->gate_mode & 256) ? 64 : 0) | ((p->gate_mode & 512) ? 32 : 0) | ((p->gate_mode & 2048) ? 16 : 0) | ((p->gate_mode & 8192) ? 8 : 0) | ((p->gate_mode & 4096) ? 2 : 0) | ((p->gate_mode & 1024) ? 5 : 0); /* bit4=cividis bit1=hilbert-fold; low nibble: basin window code (5=50dB) */
                 uint16_t mv = (uint16_t)(miscv * sc + 0.5f);
                 px[0] = px[1] = px[2] = mv;
             }
+    }
 }
 
 /* reads header; returns 1 if v2/v3 magic found and params filled (res-dependent
@@ -694,29 +702,31 @@ static int header_read(const uint16_t *rgb, int w, int nch, float maxv, ZephyrPa
 {
     float sc = maxv / 255.0f;
     uint16_t vals[11]; memset(vals, 0, sizeof vals);
+    int hbw = zy_hdr_bw(w);
     for (int blk = 0; blk < 3; ++blk) {
         float sum = 0.0f;
         for (int yy = 0; yy < ZY_HEADER_H; ++yy)
-            for (int xx = 0; xx < 16; ++xx)
-                sum += (float)rgb[((size_t)yy * w + blk * 16 + xx) * (size_t)nch];
-        vals[blk] = (uint16_t)(sum / (ZY_HEADER_H * 16) / sc + 0.5f);
+            for (int xx = 0; xx < hbw; ++xx)
+                sum += (float)rgb[((size_t)yy * w + blk * hbw + xx) * (size_t)nch];
+        vals[blk] = (uint16_t)(sum / (ZY_HEADER_H * hbw) / sc + 0.5f);
     }
     if (vals[0] != 'Z' || vals[1] != 'H' || (vals[2] != 2 && vals[2] != 3)) return 0;
     int misc31 = 0;
-    if (w >= 512) {
+    if (w >= 256) {
         float sum = 0.0f;
+        int mblk = zy_hdr_misc_blk(w) * hbw;
         for (int yy = 0; yy < ZY_HEADER_H; ++yy)
-            for (int xx = 0; xx < 16; ++xx)
-                sum += (float)rgb[((size_t)yy * w + 30 * 16 + xx) * (size_t)nch];
-        misc31 = (int)(sum / (ZY_HEADER_H * 16) / sc + 0.5f); /* bit7=bc128 bit6=yc256 bit5=blk8-512 */
+            for (int xx = 0; xx < hbw; ++xx)
+                sum += (float)rgb[((size_t)yy * w + mblk + xx) * (size_t)nch];
+        misc31 = (int)(sum / (ZY_HEADER_H * hbw) / sc + 0.5f); /* bit7=bc128 bit6=yc256 bit5=blk8-512 */
     }
     int nb2 = (vals[2] == 3) ? 11 : 10;
     for (int blk = 3; blk < nb2; ++blk) {
         float sum = 0.0f;
         for (int yy = 0; yy < ZY_HEADER_H; ++yy)
-            for (int xx = 0; xx < 16; ++xx)
-                sum += (float)rgb[((size_t)yy * w + blk * 16 + xx) * (size_t)nch];
-        vals[blk] = (uint16_t)(sum / (ZY_HEADER_H * 16) / sc + 0.5f);
+            for (int xx = 0; xx < hbw; ++xx)
+                sum += (float)rgb[((size_t)yy * w + blk * hbw + xx) * (size_t)nch];
+        vals[blk] = (uint16_t)(sum / (ZY_HEADER_H * hbw) / sc + 0.5f);
     }
     p->res = ((int)vals[3] | ((int)vals[4] << 8)) * 16;
     p->sample_rate = vals[5] * 1000;
@@ -1438,17 +1448,20 @@ static int decode_core(const ZephyrParams *p_in, const uint16_t *rgb, float *sam
     float basin_off[16];
     for (int k = 0; k < 16; ++k) basin_off[k] = 0.0f;
     float basin_win_dec = 100.0f;
-    {   /* block30 low nibble: basin window code 5 = 50 dB (gate1024) */
+    if (p.res >= 256) {   /* misc block (30 @16px / 20 @8px): basin window bit2 = 50 dB (gate1024) */
+        int hbw = zy_hdr_bw(p.res);
         float sc2 = maxv / 255.0f; float sum30 = 0.0f;
+        int mblk = zy_hdr_misc_blk(p.res) * hbw;
         for (int yy = 0; yy < ZY_HEADER_H; ++yy)
-            for (int xx = 0; xx < 16; ++xx)
-                sum30 += (float)rgb[((size_t)yy * p.res + 30 * 16 + xx) * (size_t)nch];
-        int mv30 = (int)(sum30 / (ZY_HEADER_H * 16) / sc2 + 0.5f);
+            for (int xx = 0; xx < hbw; ++xx)
+                sum30 += (float)rgb[((size_t)yy * p.res + mblk + xx) * (size_t)nch];
+        int mv30 = (int)(sum30 / (ZY_HEADER_H * hbw) / sc2 + 0.5f);
         if (mv30 & 4) basin_win_dec = 50.0f; /* bit2 of nibble (old code 5 = 0101) */
     }
     if ((p.gate_mode & 4) && hdr_ok)
         for (int k = 0; k < nb && k < 16; ++k) {
-            const uint16_t *px = rgb + ((size_t)8 * p.res + (11 + k) * 16 + 8) * (size_t)nch;
+            int hbw = zy_hdr_bw(p.res);
+            const uint16_t *px = rgb + ((size_t)8 * p.res + (11 + k) * hbw + hbw / 2) * (size_t)nch;
             basin_off[k] = (float)px[0] / maxv - 1.0f;
         }
 
@@ -1736,7 +1749,8 @@ int zephyr_encode_gen(const ZephyrParams *p, const float *samples, size_t n, uin
    Returns sr*dur samples the decoded tile will produce; 0 if no valid header. */
 size_t zephyr_tile_samples(const uint16_t *rgb, int w, int nch, float maxv)
 {
-    if (!rgb || w < 16 * 12 || nch < 1) return 0;
+    int hbw = (w >= 512 ? 16 : 8);
+    if (!rgb || w < hbw * 12 || nch < 1) return 0;
     uint16_t vals[12];
     /* average each 16x16 header block exactly like header_read: a single
        center-pixel peek reads lossy-transport noise and mis-sizes the
@@ -1744,9 +1758,9 @@ size_t zephyr_tile_samples(const uint16_t *rgb, int w, int nch, float maxv)
     for (int i = 0; i < 12; ++i) {
         float sum = 0.0f;
         for (int yy = 0; yy < ZY_HEADER_H; ++yy)
-            for (int xx = 0; xx < 16; ++xx)
-                sum += (float)rgb[((size_t)yy * w + i * 16 + xx) * (size_t)nch];
-        vals[i] = (uint16_t)(sum / (ZY_HEADER_H * 16) / maxv * 255.0f + 0.5f);
+            for (int xx = 0; xx < hbw; ++xx)
+                sum += (float)rgb[((size_t)yy * w + i * hbw + xx) * (size_t)nch];
+        vals[i] = (uint16_t)(sum / (ZY_HEADER_H * hbw) / maxv * 255.0f + 0.5f);
     }
     if (vals[0] != 90 || vals[1] != 72) return 0; /* 'Z','H' */
     size_t sr = vals[5] ? (size_t)vals[5] * 1000 : 48000;
