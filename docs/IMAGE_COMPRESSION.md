@@ -270,6 +270,17 @@ correct 4:2:0 answer. Also fixed en route: header misc flags moved
 block31->block30 (block31 at res512 IS the right sidebar — phantom
 blockchroma bit corrupted all decodes; caught by gate14 SNR collapse).
 
+### Gauntlet v3 additions (258 runs: +cividis3116, oklab9260, hilbert5164, res256read, cividis/oklab d8; 2026-12-10, bin25)
+
+New modes at exact PNG parity with readable1068 (mean SNR 9.37, logspec
+0.418): cividis3116, oklab9260, hilbert5164. WebP-lossless parity holds
+for the new d8 thermal variants (9.37/9.39). res256read is a weak tier
+(mean SNR 0.87 PNG, logspec 0.419) but the most resize-robust spectrally
+(half-resize logspec 0.521, best in column). Hilbert-fold locality pays
+under JPEG 4:4:4: logspec 0.401 vs plain readable 0.486. All v2 mode
+rows identical to v2 (zero drift). JPEG rows for all thermal variants
+remain waveform-dead (alpha construction limit, row39).
+
 ## 8. Temporal resolution rules & cramming
 
 Exact-map doctrine: image columns = STFT frames, frame f centered at
