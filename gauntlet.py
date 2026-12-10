@@ -74,6 +74,20 @@ def transport(png, kind):
         im.resize((im.width // 2, im.height // 2), Image.LANCZOS).save(p, quality=82, subsampling=2)
         Image.open(p).convert('RGB').resize((im.width, im.height), Image.LANCZOS).save(f"{OUT}/t.png")
         return f"{OUT}/t.png", kind
+    elif kind == 'jpg420q82_quarter':
+        im.resize((im.width // 4, im.height // 4), Image.LANCZOS).save(p, quality=82, subsampling=2)
+        Image.open(p).convert('RGB').resize((im.width, im.height), Image.LANCZOS).save(f"{OUT}/t.png")
+        return f"{OUT}/t.png", kind
+    elif kind == 'jpg420q60':
+        im.save(p, quality=60, subsampling=2)
+    elif kind == 'png_half':
+        im.resize((im.width // 2, im.height // 2), Image.LANCZOS).save(f"{OUT}/t.png")
+        Image.open(f"{OUT}/t.png").resize((im.width, im.height), Image.LANCZOS).save(f"{OUT}/t.png")
+        return f"{OUT}/t.png", kind
+    elif kind == 'png_quarter':
+        im.resize((im.width // 4, im.height // 4), Image.LANCZOS).save(f"{OUT}/t.png")
+        Image.open(f"{OUT}/t.png").resize((im.width, im.height), Image.LANCZOS).save(f"{OUT}/t.png")
+        return f"{OUT}/t.png", kind
     elif kind == 'webp85':
         im.save(f"{OUT}/t.webp", quality=85, method=6)
         Image.open(f"{OUT}/t.webp").convert('RGB').save(f"{OUT}/t.png")
@@ -96,8 +110,12 @@ MODES = [
     ("res256read", ['--res', '256', '--gate', '1068', '--depth16'], 0),
     ("cividis3116d8", ['--res', '512', '--gate', '3116'], 0),
     ("oklab9260d8", ['--res', '512', '--gate', '9260'], 0),
+    ("grey384",    ['--res', '384', '--gate', '64'], 64),
+    ("grey256",    ['--res', '256', '--gate', '64'], 64),
 ]
 TRANSPORTS = ['png', 'jpg444q95', 'jpg420q82', 'jpg420q75', 'jpg420q82_half', 'webp85', 'webplossless']
+SCALE_TRANSPORTS = ['jpg420q82_quarter', 'jpg420q60', 'png_half', 'png_quarter']
+SCALE_MODES = ('grey512', 'base512', 'jsafe512', 'grey384', 'grey256')
 
 def main():
     sigs = make_signals()
@@ -107,7 +125,7 @@ def main():
             tile = f"{OUT}/tile.png"
             if not run([BIN, 'encode', f"{OUT}/{sname}.wav", tile] + margs):
                 rows.append((sname, mname, 'ENCODE_FAIL', 0, 0, 0)); continue
-            for tr in TRANSPORTS:
+            for tr in TRANSPORTS + (SCALE_TRANSPORTS if mname in SCALE_MODES else []):
                 if mname == 'base1024' and tr == 'webp85':
                     continue  # runtime bound
                 if tr == 'webplossless' and mname not in ('readable1068d8', 'cividis3116d8', 'oklab9260d8'):
@@ -125,18 +143,19 @@ def main():
     # summary: mean logspec per mode x transport
     print("\n== mean logspec (lower better) ==")
     modes = [m[0] for m in MODES]
-    print("mode\\transport " + " ".join(f"{t:>16}" for t in TRANSPORTS))
+    ALLTR = TRANSPORTS + SCALE_TRANSPORTS
+    print("mode\\transport " + " ".join(f"{t:>16}" for t in ALLTR))
     for mn in modes:
         cells = []
-        for tr in TRANSPORTS:
+        for tr in ALLTR:
             v = [r[5] for r in rows if r[1] == mn and r[2] == tr and r[3] == r[3]]
             cells.append(f"{np.mean(v):16.3f}" if v else "               -")
         print(f"{mn:16s}" + " ".join(cells))
     print("\n== mean SNR ==")
-    print("mode\\transport " + " ".join(f"{t:>16}" for t in TRANSPORTS))
+    print("mode\\transport " + " ".join(f"{t:>16}" for t in ALLTR))
     for mn in modes:
         cells = []
-        for tr in TRANSPORTS:
+        for tr in ALLTR:
             v = [r[3] for r in rows if r[1] == mn and r[2] == tr and r[3] == r[3]]
             cells.append(f"{np.mean(v):16.2f}" if v else "               -")
         print(f"{mn:16s}" + " ".join(cells))
