@@ -1,0 +1,179 @@
+# WuBuZephyr
+
+**High-fidelity audio ⇄ image codec.** Music in, poster out — and the poster
+decodes back to audio. Built on the Zephyr-HD codec (James Taylor /
+WaefreBeorn, `wubuwizard` commit `c186d22`, 2 Oct 2025), slermed to pure
+C11, and improved at every layer: better fidelity per pixel, longer
+duration per poster, multichannel Dolby Atmos packing, and GAAD
+(golden-subdivision) poster layouts.
+
+> Train your audio AI on superior audio images. The PNG is the file.
+
+## Why images?
+
+An 8-bit RGB image is a dense, universal, human- *and* machine-readable
+container: 3 channels × arbitrary pixels, lossless in PNG, viewable
+anywhere, and shaped exactly like the tensors image models train on.
+Zephyr packs a spectrogram's **magnitude and phase** into the three
+channels so the round trip is waveform-shaped reconstruction, not
+Griffin-Lim guesswork:
+
+- **R** — log magnitude, 140 dB span mapped to [0, 255]
+- **G** — sin(phase) mapped [-1, 1] → [0, 255]
+- **B** — cos(phase) mapped [-1, 1] → [0, 255]
+
+Plus, per tile: a left side-bar with the mean spectrum profile, a right
+side-bar carrying the exact peak amplitude (decoder restores absolute
+level from it), and a chroma bar along the bottom. v2 tiles add a
+self-describing header strip (magic, version, resolution, sample rate,
+FFT size, duration, band count, flags) so a poster decodes itself
+without a sidecar.
+
+## Layout of a tile
+
+```
+┌──────────────────────────────────────────────┐
+│ ZS│ header strip (v2 only, 16 px)            │← self-describing params
+├─┬──────────────────────────────────────────┬─┤
+│ │ SUB      (0–100 Hz)                      │p│
+│ │ BASS     (100–300 Hz)                    │e│
+│p│ LOWMID   (300–1k)      R=mag G=sin B=cos │a│
+│r│ MID      (1k–2.5k)     9 mel-warped      │k│
+│o│ PRESENCE (2.5k–5k)     basins,           │ │
+│f│ BRILLIANCE (5k–8k)     complex-domain    │ │
+│i│ AIRLO    (8k–12k)      resize            │ │
+│l│ AIR      (12k–16k)                      │ │
+│e│ HARMONICS (16k–24k)                      │ │
+├─┼──────────────────────────────────────────┼─┤
+│ │ chroma field (HSV)                       │ │
+└─┴──────────────────────────────────────────┴─┘
+  left bar = mean spectrum profile (band-tinted in v2)
+```
+
+## v2 fidelity improvements over the 2025 original
+
+Measured on the built-in test (harmonic stack + burst, 4 s):
+
+| mode | @512 | @1024 |
+|---|---|---|
+| legacy (original algorithm) | 5.7 dB SNR | warp-flawed* |
+| **v2** | **22.7 dB** | **21.6 dB** |
+| v2 + Griffin-Lim ×8 | — | **23.1 dB** |
+
+\* The original design ties STFT hop to image width with integer
+truncation; at some resolutions the frame count ≠ column count and the
+time axis warps, decorrelating phase. v2 fixes this structurally.
+
+What changed:
+
+1. **Exact time mapping** — frames are placed at exact fractional sample
+   positions (`round(f·(N−1)/(frames−1))`), one STFT frame per image
+   column. No time-axis resize (phase can't survive being interpolated
+   in time), no warp. This alone took the codec from ~5 dB to ~22 dB.
+2. **Complex-domain resize** — magnitude, `mag·sin`, `mag·cos` are
+   resized as three linear planes (peaks survive averaging, phase is
+   magnitude-weighted), dB conversion happens *after* resize.
+   (dB-domain averaging crushes spectral peaks — measured −2 dB.)
+3. **Mel-warped band rows** — 9 frequency basins get rows by mel
+   proportion: bass basins get *more* rows than STFT bins (peak-safe
+   upscale), highs fewer. The original's fixed bar heights upscaled
+   bass bins ~15× from nothing and downscaled harmonics ~3× into mush.
+4. **Full 140 dB range** — the original clamped magnitude at −80 dB
+   into a 140 dB span, wasting half the R channel. v2 uses it all.
+5. **Self-describing header** — v2 tiles carry their parameters in the
+   top strip; `decode` needs no sidecar and no flags.
+6. **Griffin-Lim polish (optional)** — `--gl N` projects the decoded
+   spectrogram back to STFT-consistency using stored phase as init.
+
+Legacy mode (`--legacy`) reproduces the original layout exactly
+(pixel-compatible both directions with the Python codec — verified:
+C decodes Python posters at 12.9 dB SNR on the test signal, Python
+decodes C posters at 5.1 dB, matching each side's self-decode).
+
+## Duration & resolution strategies
+
+A tile is one segment (default 4 s). Posters pack many tiles;
+see [`docs/STRATEGIES.md`](docs/STRATEGIES.md) for the full matrix.
+Headline rules:
+
+- **More pixels per second = more fidelity.** A 1024² tile per 4 s is
+  the proven sweet spot; 512² still yields ~20 dB on stable material.
+- **Longer segments per tile trade time resolution for capacity.**
+  Hop must stay ≤ FFT/2 for overlap-add coverage: at 1024², ~20 s/tile
+  is the practical ceiling at n_fft 2048. Prefer more tiles over
+  longer tiles.
+- **Panel configs**: segment-per-tile posters scale any canvas —
+  2048² @512 = 8 s stereo… 5120² @512 = 94 tiles = 47 segments ≈ 3 min
+  stereo in one image. GAAD ordering (below) makes the layout
+  navigable at any size.
+- **Atmos**: one tile per channel (7.1 bed + objects), atlas grid +
+  machine-readable header strip + JSON sidecar. See
+  [`zephyr_atmos.py`](zephyr_atmos.py) and the C `atmos-encode`.
+
+## GAAD poster packing
+
+Posters use **GAAD** (Golden Aspect Adaptive Decomposition, see
+`wubuwizard/THEORY/papers/GAAD-WuBu-ST1.md`): recursive golden
+subdivision of the canvas into nested square boxes with φ proportions,
+spiral reading flow. In Zephyr posters the full tile grid keeps 100%
+capacity while the golden subdivision defines the reading order —
+biggest boxes first, time flowing along the φ descent — so a poster is
+navigable by eye and by model at thumbnail scale and full resolution
+alike. Adaptive per-box resolution (loud/complex segments get larger
+tiles) is the documented next step; v2 tiles are self-describing, so
+mixed-resolution posters already decode correctly tile-by-tile.
+
+## Quick start
+
+C11 (no dependencies beyond libm):
+
+```sh
+cd c11 && make          # builds ./zephyr
+./zephyr test           # fidelity self-test (legacy vs v2, PNG round-trip)
+./zephyr encode in.wav tile.png --res 1024            # v2 tile
+./zephyr decode tile.png out.wav                      # self-describing
+./zephyr encode in.wav tile.png --res 512 --legacy    # 2025-compatible
+./zephyr atmos-encode song71.wav poster.png --res 512 # 7.1 + objects
+./zephyr atmos-decode poster.png back.wav
+./zephyr poster-encode song.mp3 poster.png --poster 5120 --res 512
+./zephyr poster-decode poster.png back.wav
+```
+
+Python (original codec + Atmos extension + bench):
+
+```sh
+pip install librosa soundfile scikit-image pillow numpy
+python3 demo.py                       # synthetic 7.1+objects round-trip report
+python3 encode_song.py song.mp3 out/ --res 512   # whole-song legacy poster
+python3 bench.py --mp3 song.mp3       # EBU SQAM + synth fidelity bench
+```
+
+## Fidelity bench
+
+`bench.py` measures SNR, correlation, worst-second segmental SNR,
+spectral convergence, per-basin SNR, RMS error, transient lag and HF
+energy preservation against EBU SQAM reference recordings (castanets,
+glockenspiel, harpsichord, quartet, violoncello, trumpet, speech), a
+synthetic stress suite, and real music. Latest numbers land in
+[`docs/STRATEGIES.md`](docs/STRATEGIES.md).
+
+## Provenance
+
+- 2 Oct 2025 — Zephyr-HD encoder/decoder committed in
+  `waefrebeorn/wubuwizard` (`wubumind_codec.py`, commit `c186d22`):
+  five harmonic bands, 140 dB / 48 kHz design, chroma + side profile
+  bars, full encoder+decoder in one file.
+- Mar 2026 — VHF canvas work (`vhf_audio.py`) integrates the
+  spectrographic representation into video canvases; later SLERMed to
+  pure C11 in `waefrebeorn/WuBuMath`.
+- This repo — the C11 slerm of Zephyr-HD (`c11/`), v2 fidelity rebuild,
+  Atmos multichannel packing, GAAD posters, and the SQAM bench.
+
+Honest limits: PNG storage is lossless; the lossy step is the
+bin↔row resize inside each band (that's where resolution buys
+fidelity). This is an archival / AI-training / poster codec, not a
+replacement for ADM/BWF delivery masters.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

@@ -1,0 +1,612 @@
+/*
+ * zephyr_main.c -- CLI, WAV IO, Atmos atlas assembly, built-in fidelity test.
+ *
+ *   zephyr encode in.wav out.png [--res 1024] [--legacy] [--gl N]
+ *   zephyr decode in.png out.wav
+ *   zephyr atmos-encode in.wav out.png [--res 512]     (7.1 bed + objects)
+ *   zephyr atmos-decode in.png out.wav
+ *   zephyr test                                        (synthetic round-trip report)
+ *
+ * Mono tile = one Zephyr-HD segment (duration from header in v2 posters,
+ * else defaults). Atmos poster: 3-column tile grid + 16px header strip;
+ * sidecar JSON carries the channel map (same format as zephyr_atmos.py).
+ */
+#include "zephyr.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define ZY_CURR_H 16
+#define ZY_GRID_COLS 3
+#define ZY_BED71 8
+
+static float clampf_(float x) { return x < -1.0f ? -1.0f : (x > 1.0f ? 1.0f : x); }
+
+/* ---------------- WAV ---------------- */
+
+static uint32_t rd32le(const unsigned char *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static uint16_t rd16le(const unsigned char *p) { return (uint16_t)(p[0] | (p[1] << 8)); }
+
+int zephyr_wav_read(const char *path, float **ch_out, int *nch_out, int *sr_out, size_t *frames_out)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    unsigned char hdr[12];
+    if (fread(hdr, 1, 12, f) != 12 || memcmp(hdr, "RIFF", 4) || memcmp(hdr + 8, "WAVE", 4)) {
+        fclose(f); return -1;
+    }
+    int fmt = 0, nch = 0, sr = 0, bits = 0;
+    const unsigned char *data = NULL;
+    size_t data_len = 0;
+    unsigned char chunk[8];
+    /* two-pass: collect fmt + remember data offset, then read data */
+    long data_off = -1;
+    for (;;) {
+        if (fread(chunk, 1, 8, f) != 8) break;
+        uint32_t clen = rd32le(chunk + 4);
+        long here = ftell(f);
+        if (!memcmp(chunk, "fmt ", 4) && clen >= 16) {
+            unsigned char fb[40];
+            size_t want = clen < 40 ? clen : 40;
+            if (fread(fb, 1, want, f) != want) { fclose(f); return -1; }
+            fmt = rd16le(fb);
+            nch = rd16le(fb + 2);
+            sr = (int)rd32le(fb + 4);
+            bits = rd16le(fb + 14);
+            if (want < clen) fseek(f, here + (long)clen, SEEK_SET);
+        } else if (!memcmp(chunk, "data", 4)) {
+            data_off = ftell(f);
+            data_len = clen;
+            fseek(f, here + (long)clen, SEEK_SET);
+        } else {
+            fseek(f, here + (long)clen, SEEK_SET);
+        }
+        if ((clen & 1) && !feof(f)) fseek(f, 1, SEEK_CUR);
+    }
+    if (data_off < 0 || nch < 1 || sr < 1) { fclose(f); return -1; }
+    fseek(f, data_off, SEEK_SET);
+    int bps = (fmt == 3) ? 4 : (bits / 8);
+    if (bps < 1) { fclose(f); return -1; }
+    size_t frames = data_len / ((size_t)nch * (size_t)bps);
+    unsigned char *raw = (unsigned char *)malloc(data_len ? data_len : 1);
+    float *ch = (float *)malloc(sizeof(float) * (size_t)nch * (frames ? frames : 1));
+    if (!raw || !ch) { free(raw); free(ch); fclose(f); return -1; }
+    if (fread(raw, 1, data_len, f) != data_len) { free(raw); free(ch); fclose(f); return -1; }
+    fclose(f);
+    for (size_t i = 0; i < frames; ++i)
+        for (int c = 0; c < nch; ++c) {
+            size_t o = (i * (size_t)nch + c) * (size_t)bps;
+            float v;
+            if (fmt == 3 && bps == 4) {
+                float fv; memcpy(&fv, raw + o, 4); v = fv;
+            } else if (bps == 2) {
+                int16_t sv = (int16_t)rd16le(raw + o); v = (float)sv / 32768.0f;
+            } else if (bps == 4) {
+                int32_t sv = (int32_t)rd32le(raw + o); v = (float)sv / 2147483648.0f;
+            } else if (bps == 1) {
+                v = ((float)raw[o] - 128.0f) / 128.0f;
+            } else { free(raw); free(ch); return -1; }
+            ch[(size_t)c * frames + i] = v;
+        }
+    free(raw);
+    *ch_out = ch; *nch_out = nch; *sr_out = sr; *frames_out = frames;
+    (void)data;
+    return 0;
+}
+
+int zephyr_wav_write(const char *path, const float *ch, int nch, int sr, size_t frames, int float_fmt)
+{
+    FILE *f = fopen(path, "wb");
+    if (!f) return -1;
+    int bps = float_fmt ? 4 : 2;
+    uint32_t data_len = (uint32_t)(frames * (size_t)nch * (size_t)bps);
+    unsigned char hdr[44];
+    memset(hdr, 0, sizeof hdr);
+    memcpy(hdr, "RIFF", 4);
+    hdr[4] = (36 + data_len) & 0xFF; hdr[5] = ((36 + data_len) >> 8) & 0xFF;
+    hdr[6] = ((36 + data_len) >> 16) & 0xFF; hdr[7] = ((36 + data_len) >> 24) & 0xFF;
+    memcpy(hdr + 8, "WAVE", 4);
+    memcpy(hdr + 12, "fmt ", 4);
+    hdr[16] = 16;
+    uint16_t fmt = float_fmt ? 3 : 1;
+    hdr[20] = fmt & 0xFF; hdr[21] = fmt >> 8;
+    hdr[22] = nch & 0xFF; hdr[23] = (nch >> 8) & 0xFF;
+    hdr[24] = sr & 0xFF; hdr[25] = (sr >> 8) & 0xFF; hdr[26] = (sr >> 16) & 0xFF; hdr[27] = (sr >> 24) & 0xFF;
+    uint32_t byte_rate = (uint32_t)(sr * nch * bps);
+    hdr[28] = byte_rate & 0xFF; hdr[29] = (byte_rate >> 8) & 0xFF;
+    hdr[30] = (byte_rate >> 16) & 0xFF; hdr[31] = (byte_rate >> 24) & 0xFF;
+    uint16_t block = (uint16_t)(nch * bps);
+    hdr[32] = block & 0xFF; hdr[33] = block >> 8;
+    hdr[34] = (uint16_t)bps * 8;
+    memcpy(hdr + 36, "data", 4);
+    hdr[40] = data_len & 0xFF; hdr[41] = (data_len >> 8) & 0xFF;
+    hdr[42] = (data_len >> 16) & 0xFF; hdr[43] = (data_len >> 24) & 0xFF;
+    int ok = fwrite(hdr, 1, 44, f) == 44;
+    unsigned char *row = (unsigned char *)malloc((size_t)nch * bps);
+    if (!row) { fclose(f); return -1; }
+    for (size_t i = 0; ok && i < frames; ++i) {
+        for (int c = 0; c < nch; ++c) {
+            float v = clampf_(ch[(size_t)c * frames + i]);
+            if (float_fmt) memcpy(row + (size_t)c * 4, &v, 4);
+            else {
+                int16_t sv = (int16_t)llrintf(v * 32767.0f);
+                row[(size_t)c * 2] = sv & 0xFF; row[(size_t)c * 2 + 1] = (sv >> 8) & 0xFF;
+            }
+        }
+        ok = fwrite(row, 1, (size_t)nch * bps, f) == (size_t)nch * bps;
+    }
+    free(row);
+    fclose(f);
+    return ok ? 0 : -1;
+}
+
+/* ---------------- mono encode/decode ---------------- */
+
+static int do_encode_mono(const char *in_wav, const char *out_png, ZephyrParams *p)
+{
+    float *ch; int nch, sr; size_t frames;
+    if (zephyr_wav_read(in_wav, &ch, &nch, &sr, &frames)) { fprintf(stderr, "cannot read %s\n", in_wav); return 1; }
+    p->sample_rate = sr;
+    if (nch > 1) fprintf(stderr, "warning: mono encode uses channel 0 only (use atmos-encode for %dch)\n", nch);
+    uint8_t *rgb = (uint8_t *)malloc((size_t)p->res * p->res * 3);
+    int rc = zephyr_encode(p, ch, frames, rgb);
+    free(ch);
+    if (rc) { free(rgb); return 1; }
+    rc = zephyr_png_write(out_png, rgb, p->res, p->res);
+    free(rgb);
+    if (rc) { fprintf(stderr, "cannot write %s\n", out_png); return 1; }
+    printf("encoded %s -> %s (%dx%d%s)\n", in_wav, out_png, p->res, p->res, p->legacy ? " legacy" : " v2");
+    return 0;
+}
+
+static int do_decode_mono(const char *in_png, const char *out_wav, ZephyrParams *p)
+{
+    uint8_t *rgb; int w, h;
+    if (zephyr_png_read(in_png, &rgb, &w, &h)) { fprintf(stderr, "cannot read %s\n", in_png); return 1; }
+    p->res = w; /* header (v2) refines the rest inside zephyr_decode */
+    size_t frames = (size_t)p->sample_rate * (size_t)p->duration_secs;
+    float *y = (float *)malloc(sizeof(float) * frames);
+    if (!y) { free(rgb); return 1; }
+    int rc = zephyr_decode(p, rgb, y);
+    free(rgb);
+    if (rc) { free(y); return 1; }
+    rc = zephyr_wav_write(out_wav, y, 1, p->sample_rate, frames, 1);
+    free(y);
+    if (rc) { fprintf(stderr, "cannot write %s\n", out_wav); return 1; }
+    printf("decoded %s -> %s\n", in_png, out_wav);
+    return 0;
+}
+
+/* ---------------- Atmos atlas ---------------- */
+
+static const char *bed71_names[ZY_BED71] = {"L", "R", "C", "LFE", "Ls", "Rs", "Lrs", "Rrs"};
+
+static int do_atmos_encode(const char *in_wav, const char *out_png, ZephyrParams *p)
+{
+    float *ch; int nch, sr; size_t frames;
+    if (zephyr_wav_read(in_wav, &ch, &nch, &sr, &frames)) { fprintf(stderr, "cannot read %s\n", in_wav); return 1; }
+    p->sample_rate = sr;
+    int rows = (nch + ZY_GRID_COLS - 1) / ZY_GRID_COLS;
+    int aw = ZY_GRID_COLS * p->res, ah = rows * p->res + ZY_CURR_H;
+    uint8_t *atlas = (uint8_t *)calloc((size_t)aw * ah * 3, 1);
+    uint8_t *tile = (uint8_t *)malloc((size_t)p->res * p->res * 3);
+    if (!atlas || !tile) { free(ch); free(atlas); free(tile); return 1; }
+    float *peaks = (float *)calloc((size_t)nch, sizeof(float));
+    for (int c = 0; c < nch; ++c) {
+        float pk = 0.0f;
+        for (size_t i = 0; i < frames; ++i) { float a = fabsf(ch[(size_t)c * frames + i]); if (a > pk) pk = a; }
+        peaks[c] = pk;
+        if (zephyr_encode(p, ch + (size_t)c * frames, frames, tile)) { free(ch); free(atlas); free(tile); free(peaks); return 1; }
+        int r = c / ZY_GRID_COLS, cc = c % ZY_GRID_COLS;
+        for (int yy = 0; yy < p->res; ++yy)
+            memcpy(atlas + ((size_t)(ZY_CURR_H + r * p->res + yy) * aw + cc * p->res) * 3,
+                   tile + (size_t)yy * p->res * 3, (size_t)p->res * 3);
+        /* per-channel header block (same spec as zephyr_atmos.py) */
+        int kind = c < ZY_BED71 ? 0 : 1;
+        for (int yy = 0; yy < ZY_CURR_H; ++yy)
+            for (int xx = 0; xx < 16; ++xx) {
+                uint8_t *px = atlas + ((size_t)yy * aw + c * 16 + xx) * 3;
+                px[0] = (uint8_t)c;
+                px[1] = (uint8_t)(pk < 1.0f ? pk * 255.0f : 255.0f);
+                px[2] = (uint8_t)(kind * 255);
+            }
+    }
+    free(ch); free(tile);
+    int rc = zephyr_png_write(out_png, atlas, aw, ah);
+    free(atlas);
+    if (rc) { free(peaks); return 1; }
+    /* sidecar JSON (same keys as the Python extension) */
+    {
+        char jpath[1024];
+        snprintf(jpath, sizeof jpath, "%s", out_png);
+        char *dot = strrchr(jpath, '.');
+        if (dot) strcpy(dot, ".json"); else strcat(jpath, ".json");
+        FILE *jf = fopen(jpath, "w");
+        if (jf) {
+            fprintf(jf, "{\n  \"codec\": \"Zephyr-HD Atmos extension (C11)\",\n  \"sample_rate\": %d,\n  \"duration_secs_requested\": %d,\n  \"tile_res\": %d,\n  \"grid_cols\": %d,\n  \"header_height\": %d,\n  \"channels\": [\n",
+                    sr, p->duration_secs, p->res, ZY_GRID_COLS, ZY_CURR_H);
+            for (int c = 0; c < nch; ++c) {
+                const char *nm = c < ZY_BED71 ? bed71_names[c] : "Obj";
+                if (c < ZY_BED71)
+                    fprintf(jf, "    {\"index\": %d, \"name\": \"%s\", \"kind\": \"bed\", \"peak\": %.6f}%s\n",
+                            c, nm, peaks[c], c + 1 < nch ? "," : "");
+                else
+                    fprintf(jf, "    {\"index\": %d, \"name\": \"Obj%d\", \"kind\": \"object\", \"peak\": %.6f}%s\n",
+                            c, c - ZY_BED71 + 1, peaks[c], c + 1 < nch ? "," : "");
+            }
+            fprintf(jf, "  ]\n}\n");
+            fclose(jf);
+            printf("sidecar %s\n", jpath);
+        }
+    }
+    free(peaks);
+    printf("atmos-encoded %dch -> %s (%dx%d)\n", nch, out_png, aw, ah);
+    return 0;
+}
+
+/* minimal sidecar parse: find "tile_res" and count channels by "index" keys */
+static int parse_sidecar(const char *png_path, int *res_out, int *nch_out, int *dur_out, int *sr_out)
+{
+    char jpath[1024];
+    snprintf(jpath, sizeof jpath, "%s", png_path);
+    char *dot = strrchr(jpath, '.');
+    if (!dot) return -1;
+    strcpy(dot, ".json");
+    FILE *f = fopen(jpath, "rb");
+    if (!f) return -1;
+    fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
+    char *txt = (char *)malloc(sz + 1);
+    if (!txt) { fclose(f); return -1; }
+    if (fread(txt, 1, sz, f) != (size_t)sz) { free(txt); fclose(f); return -1; }
+    fclose(f);
+    txt[sz] = 0;
+    *res_out = 0; *nch_out = 0; *dur_out = 4; *sr_out = 48000;
+    const char *q;
+    if ((q = strstr(txt, "\"tile_res\""))) *res_out = atoi(strchr(q, ':') + 1);
+    if ((q = strstr(txt, "\"duration_secs_requested\""))) *dur_out = atoi(strchr(q, ':') + 1);
+    if ((q = strstr(txt, "\"sample_rate\""))) *sr_out = atoi(strchr(q, ':') + 1);
+    q = txt;
+    while ((q = strstr(q, "\"index\"")) != NULL) { (*nch_out)++; q += 7; }
+    free(txt);
+    return (*res_out > 0 && *nch_out > 0) ? 0 : -1;
+}
+
+static int do_atmos_decode(const char *in_png, const char *out_wav, ZephyrParams *p)
+{
+    int res, nch, dur, sr;
+    if (parse_sidecar(in_png, &res, &nch, &dur, &sr)) {
+        fprintf(stderr, "sidecar JSON required beside %s\n", in_png);
+        return 1;
+    }
+    uint8_t *atlas; int aw, ah;
+    if (zephyr_png_read(in_png, &atlas, &aw, &ah)) { fprintf(stderr, "cannot read %s\n", in_png); return 1; }
+    p->res = res; p->sample_rate = sr; p->duration_secs = dur;
+    size_t frames = (size_t)sr * (size_t)dur;
+    float *ch = (float *)malloc(sizeof(float) * (size_t)nch * frames);
+    uint8_t *tile = (uint8_t *)malloc((size_t)res * res * 3);
+    if (!ch || !tile) { free(atlas); free(ch); free(tile); return 1; }
+    for (int c = 0; c < nch; ++c) {
+        int r = c / ZY_GRID_COLS, cc = c % ZY_GRID_COLS;
+        for (int yy = 0; yy < res; ++yy)
+            memcpy(tile + (size_t)yy * res * 3,
+                   atlas + ((size_t)(ZY_CURR_H + r * res + yy) * aw + cc * res) * 3,
+                   (size_t)res * 3);
+        if (zephyr_decode(p, tile, ch + (size_t)c * frames)) { free(atlas); free(ch); free(tile); return 1; }
+    }
+    free(atlas); free(tile);
+    int rc = zephyr_wav_write(out_wav, ch, nch, sr, frames, 1);
+    free(ch);
+    if (rc) return 1;
+    printf("atmos-decoded %dch -> %s\n", nch, out_wav);
+    return 0;
+}
+
+/* ---------------- self-test ---------------- */
+
+static double snr_db(const float *ref, const float *est, size_t n)
+{
+    double se = 0, sn = 0;
+    for (size_t i = 0; i < n; ++i) { double e = (double)ref[i] - est[i]; se += (double)ref[i] * ref[i]; sn += e * e; }
+    if (sn <= 0) return 999.0;
+    return 10.0 * log10(se / sn);
+}
+
+static int do_test(void)
+{
+    int sr = 48000;
+    size_t n = (size_t)sr * 4;
+    float *y = (float *)malloc(sizeof(float) * n);
+    float *est = (float *)malloc(sizeof(float) * n);
+    if (!y || !est) return 1;
+    /* representative signal: harmonic stack (stable spectrum, slow tremolo)
+       + a mid burst + quiet noise floor. (A fast chirp scores ~2-4 dB even in
+       the Python original -- resize damage dominates there; stable spectra
+       are where the codec's bin-proportional v2 layout pays off.) */
+    unsigned seed = 7;
+    float ph[8] = {0};
+    for (size_t i = 0; i < n; ++i) {
+        float t = (float)i / sr;
+        float trem = 0.75f + 0.25f * sinf(2.0f * 3.14159265f * 0.5f * t);
+        float v = 0.0f;
+        for (int k = 0; k < 8; ++k) {
+            float f = 110.0f * (float)(k + 1);
+            ph[k] += 2.0f * 3.14159265f * f / (float)sr;
+            v += (0.22f / (float)(k + 1)) * sinf(ph[k]);
+        }
+        seed = seed * 1664525u + 1013904223u;
+        float nz = ((float)(seed >> 9) / 8388608.0f - 1.0f) * 0.02f;
+        y[i] = trem * v + nz;
+        if (i > n / 3 && i < n / 3 + sr / 8) y[i] += 0.25f * sinf(2.0f * 3.14159265f * 997.0f * t);
+    }
+    int fails = 0;
+    struct { const char *label; int res, legacy, gl; } cases[5] = {
+        {"legacy res512", 512, 1, 0},
+        {"legacy res640", 640, 1, 0},
+        {"v2     res512", 512, 0, 0},
+        {"v2     res1024", 1024, 0, 0},
+        {"v2     res1024 +GL8", 1024, 0, 8},
+    };
+    for (int ci = 0; ci < 5; ++ci) {
+        ZephyrParams p; zephyr_default_params(&p);
+        p.res = cases[ci].res; p.legacy = cases[ci].legacy; p.gl_iters = cases[ci].gl;
+        uint8_t *rgb = (uint8_t *)malloc((size_t)p.res * p.res * 3);
+        /* force the legacy decoder path for legacy case (no header in legacy tiles):
+           decode params come from caller defaults, matching Python caller contract */
+        int rc1 = zephyr_encode(&p, y, n, rgb);
+        int rc2 = rc1 ? -1 : zephyr_decode(&p, rgb, est);
+        double s = (rc1 || rc2) ? -999.0 : snr_db(y, est, n);
+        printf("%-22s SNR %8.2f dB\n", cases[ci].label, s);
+        double thresh = cases[ci].legacy ? 3.0 : 8.0; /* legacy512 faithful ~5.5dB; v2 must clear 8 */
+        if (ci != 1 && (rc1 || rc2 || s < thresh)) fails++; /* ci1=legacy640: original-design warp flaw, informational */
+        free(rgb);
+    }
+    /* PNG round-trip through disk (stored writer + reader) */
+    {
+        ZephyrParams p; zephyr_default_params(&p); p.res = 512;
+        uint8_t *rgb = (uint8_t *)malloc((size_t)p.res * p.res * 3);
+        if (!zephyr_encode(&p, y, n, rgb)) {
+            zephyr_png_write("/tmp/zephyr_test.png", rgb, p.res, p.res);
+            uint8_t *back; int w, h;
+            if (!zephyr_png_read("/tmp/zephyr_test.png", &back, &w, &h)) {
+                int same = (w == p.res && h == p.res &&
+                            !memcmp(back, rgb, (size_t)p.res * p.res * 3));
+                printf("png disk round-trip      %s\n", same ? "identical" : "DIFFER");
+                if (!same) fails++;
+                free(back);
+            } else { printf("png read FAILED\n"); fails++; }
+        }
+        free(rgb);
+    }
+    free(y); free(est);
+    printf("test %s\n", fails ? "FAIL" : "PASS");
+    return fails ? 1 : 0;
+}
+
+
+/* ---------------- GAAD poster (golden-subdivision packing) ----------------
+ * GAAD (Golden Aspect Adaptive Decomposition, wubuwizard THEORY/papers/
+ * GAAD-WuBu-ST1.md): recursive subdivision into square + residual rectangle.
+ * Poster layout: canvas pre-split at phi, then golden subdivision yields
+ * descending square leaves; tiles (T x T) fill leaves in walk order, which
+ * is also time order (segment 0 first). Deterministic: decoder re-walks.
+ * Capacity = number of tile slots; input longer than capacity truncates
+ * (sidecar records actual segments). */
+
+typedef struct { int x, y, s; } GaadLeaf;
+
+static void gaad_recurse(GaadLeaf *leaves, int *n, int cap, int x, int y, int w, int h, int T)
+{
+    if (w < T || h < T || *n >= cap) return;
+    if (w > h) {
+        if (*n < cap) { leaves[*n].x = x; leaves[*n].y = y; leaves[*n].s = h; (*n)++; }
+        gaad_recurse(leaves, n, cap, x + h, y, w - h, h, T);
+    } else if (h > w) {
+        if (*n < cap) { leaves[*n].x = x; leaves[*n].y = y; leaves[*n].s = w; (*n)++; }
+        gaad_recurse(leaves, n, cap, x, y + w, w, h - w, T);
+    } else {
+        if (*n < cap) { leaves[*n].x = x; leaves[*n].y = y; leaves[*n].s = w; (*n)++; }
+    }
+}
+
+/* Tile slot positions in time order. v1.1: FULL grid capacity (no wasted
+ * canvas); GAAD golden subdivision defines the READING ORDER only -- cells
+ * are visited leaf-by-leaf in golden descent order (big boxes first, spiral
+ * flow), cells in sub-tile remainders last. Deterministic both directions. */
+typedef struct { int x, y, rank; } GaadCell;
+static int gaad_cell_cmp(const void *a, const void *b)
+{
+    const GaadCell *ca = (const GaadCell *)a, *cb = (const GaadCell *)b;
+    if (ca->rank != cb->rank) return ca->rank - cb->rank;
+    if (ca->y != cb->y) return ca->y - cb->y;
+    return ca->x - cb->x;
+}
+static int gaad_tile_positions(int W, int H, int T, int **pos_out)
+{
+    GaadLeaf *leaves = (GaadLeaf *)malloc(sizeof(GaadLeaf) * 4096);
+    int cols = W / T, rows = H / T;
+    GaadCell *cells = (GaadCell *)malloc(sizeof(GaadCell) * (size_t)(cols * rows + 1));
+    int *pos = (int *)malloc(sizeof(int) * 2 * (size_t)(cols * rows + 16));
+    if (!leaves || !cells || !pos) { free(leaves); free(cells); free(pos); return -1; }
+    int n = 0;
+    const double PHI = 1.6180339887498949;
+    int w1 = (int)((double)W / PHI);
+    if (w1 < T) w1 = W < T ? W : T;
+    gaad_recurse(leaves, &n, 4096, 0, 0, w1, H, T);
+    gaad_recurse(leaves, &n, 4096, w1, 0, W - w1, H, T);
+    int m = 0;
+    for (int gy = 0; gy < rows; ++gy)
+        for (int gx = 0; gx < cols; ++gx) {
+            int cx = gx * T + T / 2, cy = gy * T + T / 2;
+            int rank = 100000; /* dead-space remainders last */
+            for (int i = 0; i < n; ++i) {
+                if (cx >= leaves[i].x && cx < leaves[i].x + leaves[i].s &&
+                    cy >= leaves[i].y && cy < leaves[i].y + leaves[i].s) { rank = i; break; }
+            }
+            cells[m].x = gx * T; cells[m].y = gy * T; cells[m].rank = rank; m++;
+        }
+    qsort(cells, (size_t)m, sizeof(GaadCell), gaad_cell_cmp);
+    for (int i = 0; i < m; ++i) { pos[2 * i] = cells[i].x; pos[2 * i + 1] = cells[i].y; }
+    free(leaves); free(cells);
+    *pos_out = pos;
+    return m;
+}
+
+static int do_poster_encode(const char *in_wav, const char *out_png, ZephyrParams *p, int poster)
+{
+    float *ch; int nch, sr; size_t frames;
+    if (zephyr_wav_read(in_wav, &ch, &nch, &sr, &frames)) { fprintf(stderr, "cannot read %s\n", in_wav); return 1; }
+    p->sample_rate = sr;
+    int T = p->res;
+    int *pos = NULL;
+    int slots = gaad_tile_positions(poster, poster, T, &pos);
+    if (slots < 0) { free(ch); return 1; }
+    size_t seg_frames = (size_t)sr * (size_t)p->duration_secs;
+    int want_segs = (int)((frames + seg_frames - 1) / seg_frames);
+    int cap_segs = slots / nch;
+    int nseg = want_segs < cap_segs ? want_segs : cap_segs;
+    if (nseg < want_segs)
+        fprintf(stderr, "warning: poster capacity %d segments (%ds), input has %d -- truncating\n",
+                cap_segs, cap_segs * p->duration_secs, want_segs);
+    uint8_t *canvas = (uint8_t *)calloc((size_t)poster * poster * 3, 1);
+    uint8_t *tile = (uint8_t *)malloc((size_t)T * T * 3);
+    if (!canvas || !tile) { free(ch); free(pos); free(canvas); free(tile); return 1; }
+    for (int s = 0; s < nseg; ++s)
+        for (int c = 0; c < nch; ++c) {
+            int idx = s * nch + c;
+            if (zephyr_encode(p, ch + (size_t)c * frames + (size_t)s * seg_frames,
+                              seg_frames, tile)) { free(ch); free(pos); free(canvas); free(tile); return 1; }
+            int x = pos[2 * idx], y = pos[2 * idx + 1];
+            for (int yy = 0; yy < T; ++yy)
+                memcpy(canvas + ((size_t)(y + yy) * poster + x) * 3, tile + (size_t)yy * T * 3, (size_t)T * 3);
+        }
+    free(ch); free(pos); free(tile);
+    int rc = zephyr_png_write(out_png, canvas, poster, poster);
+    free(canvas);
+    if (rc) { fprintf(stderr, "cannot write %s\n", out_png); return 1; }
+    {
+        char jpath[1024];
+        snprintf(jpath, sizeof jpath, "%s", out_png);
+        char *dot = strrchr(jpath, '.');
+        if (dot) strcpy(dot, ".json"); else strcat(jpath, ".json");
+        FILE *jf = fopen(jpath, "w");
+        if (jf) {
+            fprintf(jf, "{\n  \"codec\": \"Zephyr-HD GAAD poster (C11)\",\n  \"layout\": \"gaad-golden-division v1\",\n"
+                        "  \"poster\": [%d, %d],\n  \"tile_res\": %d,\n  \"seg_secs\": %d,\n"
+                        "  \"duration_secs_requested\": %d,\n  \"sample_rate\": %d,\n  \"channels\": %d,\n"
+                        "  \"segments\": %d,\n  \"duration_secs\": %d\n}\n",
+                    poster, poster, T, p->duration_secs, p->duration_secs, sr, nch, nseg,
+                    nseg * p->duration_secs);
+            fclose(jf);
+        }
+    }
+    printf("poster-encoded %ds (%d segs x %dch) -> %s (%dx%d, tile %d)\n",
+           nseg * p->duration_secs, nseg, nch, out_png, poster, poster, T);
+    return 0;
+}
+
+static int poster_sidecar_val(const char *txt, const char *key)
+{
+    const char *q = strstr(txt, key);
+    if (!q) return 0;
+    q = strchr(q, ':');
+    return q ? atoi(q + 1) : 0;
+}
+
+static int do_poster_decode(const char *in_png, const char *out_wav, ZephyrParams *p)
+{
+    char jpath[1024];
+    snprintf(jpath, sizeof jpath, "%s", in_png);
+    char *dot = strrchr(jpath, '.');
+    if (!dot) { fprintf(stderr, "sidecar required\n"); return 1; }
+    strcpy(dot, ".json");
+    FILE *jf = fopen(jpath, "rb");
+    if (!jf) { fprintf(stderr, "sidecar %s missing\n", jpath); return 1; }
+    fseek(jf, 0, SEEK_END); long jsz = ftell(jf); fseek(jf, 0, SEEK_SET);
+    char *txt = (char *)malloc(jsz + 1);
+    if (!txt || fread(txt, 1, jsz, jf) != (size_t)jsz) { free(txt); fclose(jf); return 1; }
+    fclose(jf); txt[jsz] = 0;
+    int T = poster_sidecar_val(txt, "\"tile_res\"");
+    int nseg = poster_sidecar_val(txt, "\"segments\"");
+    int nch = poster_sidecar_val(txt, "\"channels\"");
+    int sr = poster_sidecar_val(txt, "\"sample_rate\"");
+    int dur = poster_sidecar_val(txt, "\"duration_secs_requested\"");
+    free(txt);
+    if (T < 16 || nseg < 1 || nch < 1 || sr < 1 || dur < 1) { fprintf(stderr, "bad sidecar\n"); return 1; }
+    uint8_t *canvas; int W, H;
+    if (zephyr_png_read(in_png, &canvas, &W, &H)) { fprintf(stderr, "cannot read %s\n", in_png); return 1; }
+    int *pos = NULL;
+    int slots = gaad_tile_positions(W, H, T, &pos);
+    if (slots < nseg * nch) { free(canvas); free(pos); fprintf(stderr, "poster too small for sidecar\n"); return 1; }
+    p->res = T; p->sample_rate = sr; p->duration_secs = dur;
+    size_t seg_frames = (size_t)sr * (size_t)dur;
+    float *ch = (float *)malloc(sizeof(float) * (size_t)nch * seg_frames * (size_t)nseg);
+    uint8_t *tile = (uint8_t *)malloc((size_t)T * T * 3);
+    if (!ch || !tile) { free(canvas); free(pos); free(ch); free(tile); return 1; }
+    for (int s = 0; s < nseg; ++s)
+        for (int c = 0; c < nch; ++c) {
+            int idx = s * nch + c;
+            int x = pos[2 * idx], y = pos[2 * idx + 1];
+            for (int yy = 0; yy < T; ++yy)
+                memcpy(tile + (size_t)yy * T * 3, canvas + ((size_t)(y + yy) * W + x) * 3, (size_t)T * 3);
+            if (zephyr_decode(p, tile, ch + ((size_t)c * nseg + s) * seg_frames)) {
+                free(canvas); free(pos); free(ch); free(tile); return 1;
+            }
+        }
+    free(canvas); free(pos); free(tile);
+    /* deinterleave segment blocks into planar channels */
+    float *planar = (float *)malloc(sizeof(float) * (size_t)nch * seg_frames * (size_t)nseg);
+    if (!planar) { free(ch); return 1; }
+    for (int c = 0; c < nch; ++c)
+        for (int s = 0; s < nseg; ++s)
+            memcpy(planar + (size_t)c * seg_frames * nseg + (size_t)s * seg_frames,
+                   ch + ((size_t)c * nseg + s) * seg_frames, sizeof(float) * seg_frames);
+    free(ch);
+    int rc = zephyr_wav_write(out_wav, planar, nch, sr, seg_frames * (size_t)nseg, 1);
+    free(planar);
+    if (rc) return 1;
+    printf("poster-decoded %ds (%d segs x %dch) -> %s\n", nseg * dur, nseg, nch, out_wav);
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc < 2) {
+        fprintf(stderr,
+            "usage: zephyr encode|decode|atmos-encode|atmos-decode|test ...\n"
+            "  encode in.wav out.png [--res N] [--legacy] [--gl N]\n"
+            "  decode in.png out.wav [--legacy] [--gl N]\n"
+            "  atmos-encode in.wav out.png [--res N] [--legacy]\n"
+            "  atmos-decode in.png out.wav\n"
+            "  poster-encode in.wav out.png --poster 2048 --res 512 [--dur 4]\n"
+            "  poster-decode in.png out.wav\n");
+        return 2;
+    }
+    ZephyrParams p; zephyr_default_params(&p);
+    int poster_px = 2048;
+    const char *cmd = argv[1];
+    if (!strcmp(cmd, "test")) return do_test();
+    const char *in = NULL, *out = NULL;
+    for (int i = 2; i < argc; ++i) {
+        if (!strcmp(argv[i], "--res") && i + 1 < argc) p.res = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--legacy")) p.legacy = 1;
+        else if (!strcmp(argv[i], "--gl") && i + 1 < argc) p.gl_iters = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--dur") && i + 1 < argc) p.duration_secs = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--poster") && i + 1 < argc) poster_px = atoi(argv[++i]);
+        else if (!in) in = argv[i];
+        else if (!out) out = argv[i];
+    }
+    if (!in || !out) { fprintf(stderr, "need input and output paths\n"); return 2; }
+    if (!strcmp(cmd, "encode")) return do_encode_mono(in, out, &p);
+    if (!strcmp(cmd, "decode")) return do_decode_mono(in, out, &p);
+    if (!strcmp(cmd, "atmos-encode")) return do_atmos_encode(in, out, &p);
+    if (!strcmp(cmd, "atmos-decode")) return do_atmos_decode(in, out, &p);
+    if (!strcmp(cmd, "poster-encode")) return do_poster_encode(in, out, &p, poster_px);
+    if (!strcmp(cmd, "poster-decode")) return do_poster_decode(in, out, &p);
+    fprintf(stderr, "unknown command %s\n", cmd);
+    return 2;
+}
