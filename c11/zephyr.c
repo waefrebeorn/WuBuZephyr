@@ -936,6 +936,84 @@ static int encode_core(const ZephyrParams *p_in, const float *samples, size_t n,
                     if (nch == 4) q[3] = (uint16_t)maxv;
                 }
         }
+        /* calibration ramp: horizontal gradient + gray patches in the free
+           top strip right of the finders (viz only) -- exposure/white-point
+           reference for human/VLM readers after resize or recompression */
+        if (p.res >= 512) {
+            int x0 = 400, x1 = p.res - 16;
+            for (int xx = x0; xx < x1; ++xx) {
+                float u = (float)(xx - x0) / (float)(x1 - x0 > 0 ? x1 - x0 : 1);
+                float rr, gg, bb;
+                plasma_rgb(u, &rr, &gg, &bb);
+                for (int yy = 0; yy < 16; ++yy) {
+                    uint16_t *q = rgb_out + ((size_t)yy * p.res + xx) * nch;
+                    q[0] = (uint16_t)(rr * maxv + 0.5f);
+                    q[1] = (uint16_t)(gg * maxv + 0.5f);
+                    q[2] = (uint16_t)(bb * maxv + 0.5f);
+                    if (nch == 4) q[3] = (uint16_t)maxv;
+                }
+            }
+            for (int pi_ = 0; pi_ < 4; ++pi_) {
+                float gv = 0.15f + 0.25f * (float)pi_;
+                for (int yy = 1; yy < 15; ++yy)
+                    for (int xx = x0 + 4 + pi_ * 8; xx < x0 + 10 + pi_ * 8 && xx < x1; ++xx) {
+                        uint16_t *q = rgb_out + ((size_t)yy * p.res + xx) * nch;
+                        q[0] = q[1] = q[2] = (uint16_t)(gv * maxv + 0.5f);
+                        if (nch == 4) q[3] = (uint16_t)maxv;
+                    }
+            }
+        }
+        /* warmth strip: per-second timbre color in the strip above the tick
+           rows (viz only; decoder never reads the chroma strip). Spectral
+           centroid -> color temperature: warm/low-centroid = orange,
+           bright/high-centroid = blue (Essentia centroid-temperature and
+           Sonicolour mappings); value = relative per-second energy. */
+        {
+            int nsec = (int)((n + (size_t)p.sample_rate - 1) / (size_t)p.sample_rate);
+            float *cnum = (float *)xmalloc(sizeof(float) * (size_t)(nsec > 0 ? nsec : 1));
+            float *cden = (float *)xmalloc(sizeof(float) * (size_t)(nsec > 0 ? nsec : 1));
+            if (cnum && cden) {
+                for (int s = 0; s < nsec; ++s) { cnum[s] = 0.0f; cden[s] = 0.0f; }
+                for (int f = 0; f < frames; ++f) {
+                    long ctr = frames > 1 ? lround((double)f * (double)(n - 1) / (double)(frames - 1)) : 0;
+                    int s = (int)(ctr / p.sample_rate);
+                    if (s < 0 || s >= nsec) continue;
+                    for (int b = 1; b < bins; ++b) {
+                        float m = sp.mag[(size_t)b * frames + f];
+                        double e = (double)m * (double)m;
+                        cnum[s] += (float)((double)b * e);
+                        cden[s] += (float)e;
+                    }
+                }
+                float lmax = 0.0f;
+                for (int s = 0; s < nsec; ++s) if (cden[s] > lmax) lmax = cden[s];
+                int ytop = p.res - chroma_h, ybot = p.res - 6;
+                if (ybot > ytop + 2 && n > 1) {
+                    for (int s = 0; s < nsec; ++s) {
+                        int c0 = ZY_SIDE_W + (int)((double)s * p.sample_rate / (double)(n - 1) * (double)(feat_w - 1) + 0.5);
+                        int c1 = ZY_SIDE_W + (int)((double)(s + 1) * p.sample_rate / (double)(n - 1) * (double)(feat_w - 1) + 0.5);
+                        if (c1 <= c0) c1 = c0 + 1;
+                        if (c1 > ZY_SIDE_W + feat_w) c1 = ZY_SIDE_W + feat_w;
+                        float fhz = cden[s] > 0 ? (cnum[s] / cden[s]) * (float)p.sample_rate / (float)(p.n_fft > 0 ? p.n_fft : 2048) : 0.0f;
+                        float w01 = 0.5f;
+                        if (fhz > 1.0f) { w01 = logf(fhz / 100.0f) / logf(240.0f); if (w01 < 0) w01 = 0; if (w01 > 1) w01 = 1; }
+                        float hue = 0.05f + 0.57f * w01;
+                        float val = 0.25f + 0.75f * (lmax > 0 ? cden[s] / lmax : 0.0f);
+                        float rr, gg, bb;
+                        hsv2rgb(hue, 0.85f, val, &rr, &gg, &bb);
+                        for (int yy = ytop; yy < ybot; ++yy)
+                            for (int xx = c0; xx < c1; ++xx) {
+                                uint16_t *q = rgb_out + ((size_t)yy * p.res + xx) * nch;
+                                q[0] = (uint16_t)(rr * maxv + 0.5f);
+                                q[1] = (uint16_t)(gg * maxv + 0.5f);
+                                q[2] = (uint16_t)(bb * maxv + 0.5f);
+                                if (nch == 4) q[3] = (uint16_t)maxv;
+                            }
+                    }
+                }
+                free(cnum); free(cden);
+            } else { free(cnum); free(cden); }
+        }
         for (int tsec = 0; tsec * p.sample_rate < (int)n; ++tsec) {
             int col = ZY_SIDE_W + (int)((double)tsec * p.sample_rate /
                         (double)(n - 1) * (double)(feat_w - 1) + 0.5);
