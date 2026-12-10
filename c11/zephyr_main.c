@@ -645,7 +645,7 @@ static void hilbert_d2xy(int n, int d, int *x, int *y)
     }
 }
 
-static int do_gaad_shapes_encode(const char *in_wav, const char *out_png, ZephyrParams *p, int poster, int poster_h, int golden_time, int layout_hilbert, int mixed_res)
+static int do_gaad_shapes_encode(const char *in_wav, const char *out_png, ZephyrParams *p, int poster, int poster_h, int golden_time, int layout_hilbert, int mixed_res, int octave)
 {
     float *ch; int nch, sr; size_t frames;
     if (zephyr_wav_read(in_wav, &ch, &nch, &sr, &frames)) { fprintf(stderr, "cannot read %s\n", in_wav); return 1; }
@@ -686,7 +686,8 @@ static int do_gaad_shapes_encode(const char *in_wav, const char *out_png, Zephyr
     int rem = total_s - base * nlv;
     int nch_out = p->channels >= 4 ? 4 : 3;
     uint16_t *canvas = (uint16_t *)calloc((size_t)poster * (size_t)poster_h * (size_t)nch_out, sizeof(uint16_t));
-    uint16_t *tile = (uint16_t *)malloc(sizeof(uint16_t) * (size_t)T * T * (size_t)nch_out);
+    int Tbuf = (octave && T < 1024) ? 1024 : T;
+    uint16_t *tile = (uint16_t *)malloc(sizeof(uint16_t) * (size_t)Tbuf * Tbuf * (size_t)nch_out);
     if (!canvas || !tile) { free(ch); free(canvas); free(tile); return 1; }
     /* json sidecar path: <out>.shapes.json */
     char jpath[1024]; snprintf(jpath, sizeof jpath, "%s.shapes.json", out_png);
@@ -778,10 +779,31 @@ static int do_gaad_shapes_encode(const char *in_wav, const char *out_png, Zephyr
                 }
             }
         }
+        /* octave redundancy: hi-res (1024) companion exact file for ch0 when
+           the leaf tile is below 1024 (composite unchanged) */
+        char hi_part[512] = "";
+        if (octave && tile_ok && lres < 1024) {
+            float *segbuf = (float *)calloc(segf, sizeof(float));
+            if (segbuf) {
+                size_t avail = frames - cursor < segf ? frames - cursor : segf;
+                memcpy(segbuf, ch + cursor, avail * sizeof(float));
+                ZephyrParams tp2 = tp; tp2.res = 1024;
+                char hpath[1024];
+                snprintf(hpath, sizeof hpath, "%s", tpath);
+                char *hd = strrchr(hpath, '.'); if (hd) strcpy(hd, "_hi1024.png");
+                if (!zephyr_encode_gen(&tp2, segbuf, segf, tile)) {
+                    if (!zephyr_png_write_gen(hpath, tile, 1024, 1024, nch_out, tp.depth == 16 ? 16 : 8)) {
+                        const char *hbn = strrchr(hpath, '/'); hbn = hbn ? hbn + 1 : hpath;
+                        snprintf(hi_part, sizeof hi_part, ", \"hi_file\": \"%s\"", hbn);
+                    }
+                }
+                free(segbuf);
+            }
+        }
         if (jf && tile_ok) {
             const char *bn = strrchr(tpath, '/'); bn = bn ? bn + 1 : tpath;
-            fprintf(jf, "    {\"i\": %d, \"rect\": [%d, %d, %d, %d], \"start_s\": %.3f, \"dur_s\": %d, \"res\": %d, \"file\": \"%s\"}%s\n",
-                    i, lv[i].x, lv[i].y, lv[i].w, lv[i].h, (double)cursor / sr, dsec, lres, bn,
+            fprintf(jf, "    {\"i\": %d, \"rect\": [%d, %d, %d, %d], \"start_s\": %.3f, \"dur_s\": %d, \"res\": %d, \"file\": \"%s\"%s}%s\n",
+                    i, lv[i].x, lv[i].y, lv[i].w, lv[i].h, (double)cursor / sr, dsec, lres, bn, hi_part,
                     (i + 1 < nlv && cursor + segf < frames) ? "," : "");
         }
         cursor += segf;
@@ -1067,7 +1089,7 @@ int main(int argc, char **argv)
         return 2;
     }
     ZephyrParams p; zephyr_default_params(&p);
-    int poster_px = 2048, poster_h = 2048, golden_time = 0, layout_hilbert = 0, mixed_res = 0;
+    int poster_px = 2048, poster_h = 2048, golden_time = 0, layout_hilbert = 0, mixed_res = 0, octave = 0;
     const char *cmd = argv[1];
     if (!strcmp(cmd, "test")) return do_test();
     const char *in = NULL, *out = NULL;
@@ -1086,6 +1108,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--golden-time")) golden_time = 1;
         else if (!strcmp(argv[i], "--hilbert")) layout_hilbert = 1;
         else if (!strcmp(argv[i], "--mixed-res")) mixed_res = 1;
+        else if (!strcmp(argv[i], "--octave")) octave = 1;
         else if (!strcmp(argv[i], "--depth16")) p.depth = 16;
         else if (!strcmp(argv[i], "--rgba")) p.channels = 4;
         else if (!strcmp(argv[i], "--alpha-resid")) { p.alpha_mode = 1; p.channels = 4; }
@@ -1101,7 +1124,7 @@ int main(int argc, char **argv)
     if (!strcmp(cmd, "atmos-decode")) return do_atmos_decode(in, out, &p);
     if (!strcmp(cmd, "poster-encode")) return do_poster_encode(in, out, &p, poster_px);
     if (!strcmp(cmd, "poster-decode")) return do_poster_decode(in, out, &p);
-    if (!strcmp(cmd, "gaad-shapes")) return do_gaad_shapes_encode(in, out, &p, poster_px, poster_h, golden_time, layout_hilbert, mixed_res);
+    if (!strcmp(cmd, "gaad-shapes")) return do_gaad_shapes_encode(in, out, &p, poster_px, poster_h, golden_time, layout_hilbert, mixed_res, octave);
     if (!strcmp(cmd, "quat-encode")) return do_quat_encode(in, out, &p);
     if (!strcmp(cmd, "quat-decode")) return do_quat_decode(in, out, &p);
     if (!strcmp(cmd, "quat-vision")) return do_quat_vision(in, out);
