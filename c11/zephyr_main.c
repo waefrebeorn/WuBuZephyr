@@ -827,8 +827,11 @@ static int do_gaad_shapes_encode(const char *in_wav, const char *out_png, Zephyr
            gate1068 decode corr 0.0084. Exact files stay decodable. */
         int lres = T;
         if (mixed_res) {
-            int mn = lv[i].w < lv[i].h ? lv[i].w : lv[i].h;
-            lres = mn >= 512 ? 1024 : (mn >= 256 ? 512 : 256); /* compact header (row52) allows 256 tier */
+            /* area-based tiers (min-dim fails on wide leaves: Hilbert cells
+               396x245 would all fall to 256 -- measured v3 bug, tile0 lo
+               res256 dur16 SNR -0.00 = cram collapse) */
+            long area = (long)lv[i].w * (long)lv[i].h;
+            lres = area >= 512L * 512L ? 1024 : (area >= 256L * 256L ? 512 : 256);
             if (lres > T) lres = T;
             tp.res = lres;
         }
