@@ -1253,9 +1253,15 @@ size_t zephyr_tile_samples(const uint16_t *rgb, int w, int nch, float maxv)
 {
     if (!rgb || w < 16 * 12 || nch < 1) return 0;
     uint16_t vals[12];
+    /* average each 16x16 header block exactly like header_read: a single
+       center-pixel peek reads lossy-transport noise and mis-sizes the
+       decode buffer (heap overflow found by ASAN on WebP-roundtripped PNG) */
     for (int i = 0; i < 12; ++i) {
-        const uint16_t *px = rgb + (size_t)(i * 16 + 8) * (size_t)nch;
-        vals[i] = (uint16_t)((float)px[0] / maxv * 255.0f + 0.5f);
+        float sum = 0.0f;
+        for (int yy = 0; yy < ZY_HEADER_H; ++yy)
+            for (int xx = 0; xx < 16; ++xx)
+                sum += (float)rgb[((size_t)yy * w + i * 16 + xx) * (size_t)nch];
+        vals[i] = (uint16_t)(sum / (ZY_HEADER_H * 16) / maxv * 255.0f + 0.5f);
     }
     if (vals[0] != 90 || vals[1] != 72) return 0; /* 'Z','H' */
     size_t sr = vals[5] ? (size_t)vals[5] * 1000 : 48000;

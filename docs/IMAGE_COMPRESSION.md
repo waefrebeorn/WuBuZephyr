@@ -306,6 +306,27 @@ round(f*(len-1)/(frames-1)). Effective hop = samples/frames.
 - Fractal mini: whole canvas downscaled into the deepest smallest leaf
   (Droste recursion) — vision-confirmed readable; per-tile files stay
   exact (composite is identity, tiles are storage).
-- Open defect (vision): macro+cell layout still reads as uniform grid;
-  golden macro boundaries don't break column alignment. Next: per-macro
-  cell geometry from phi (not uniform <=420 px cells).
+- Layout generations measured by vision: (A) uniform <=420px cells in
+  golden macros -> uniform grid read. (B) canvas-direct two-pass fractal
+  spiral -> treemap read + unwritten-leaf voids (gt_k < nlv). (C) CURRENT:
+  golden strip macros (shape_recurse) + Fibonacci corner-cut cells inside
+  (min 170 px, emit-always remainders) + golden-time min 1 s over ALL
+  leaves (no voids). Vision: recursive phi guillotine cascade -- sizes
+  decrease phi-wise parent->child toward the bottom-right corner, every
+  cell a scaled copy of the tile motif (maroon header/pink field/neon
+  footer), smallest sliver still structured. It is a cascade/treemap in
+  phi, not a perimeter-walk spiral chain; one earlier render read as
+  spiral, later reads say cascade -- the cascade is the honest name.
+- Capacity: Gen-C yields ~11-16 leaves/canvas; long songs use the
+  documented cram bend (golden allocator raises maxd, CF>1.5 warning).
+  Finer subdivision (min 96-120) reads as columns and breaks the cascade
+  -- capacity vs identity is a real dial, default to identity.
+
+### Decoder robustness fix (WebP-roundtripped PNG crash)
+`zephyr_tile_samples` peeked single header pixels to size decode buffers;
+after lossy transport those pixels are noise -> undersized buffer ->
+heap-buffer-overflow in ISTFT (ASAN-caught, rc -6 free(): invalid pointer
+in gauntlet WebP rows). Fixed: block-averaged sizing identical to
+header_read. WebP85 base512 then measures SNR 0.29 dB -- VP8 intra
+prediction + 4:2:0 kills phasor (and grey logspec 0.831 in gauntlet):
+WebP lossy is a hostile transport tier for Zephyr; avoid.

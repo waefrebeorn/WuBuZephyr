@@ -580,37 +580,64 @@ static void shape_recurse(ShapeLeaf *lv, int *n, int cap, int x, int y, int w, i
     }
 }
 
+/* Fibonacci square-cut spiral cells: cut a min-side square from a rotating
+   corner (TL->TR->BR->BL), recurse the remainder; sizes decay by phi,
+   cuts terminate (unlike both-halves recursion which aligns into grids). */
+static void spiral_cells(ShapeLeaf *lv, int *n, int cap, int x, int y, int w, int h, int dir, int depth, int min_side)
+{
+    if (*n >= cap) return;
+    int m = w < h ? w : h;
+    if (w < 1 || h < 1) return;
+    if (m < min_side || depth > 40) {
+        lv[*n] = (ShapeLeaf){x, y, w, h}; (*n)++;
+        return;
+    }
+    int s = m;
+    switch (dir & 3) {
+    case 0: lv[*n] = (ShapeLeaf){x, y, s, s}; (*n)++;
+        if (w >= h) spiral_cells(lv, n, cap, x + s, y, w - s, h, 1, depth + 1, min_side);
+        else        spiral_cells(lv, n, cap, x, y + s, w, h - s, 1, depth + 1, min_side);
+        break;
+    case 1: lv[*n] = (ShapeLeaf){x + w - s, y, s, s}; (*n)++;
+        if (w >= h) spiral_cells(lv, n, cap, x, y, w - s, h, 2, depth + 1, min_side);
+        else        spiral_cells(lv, n, cap, x, y + s, w, h - s, 2, depth + 1, min_side);
+        break;
+    case 2: lv[*n] = (ShapeLeaf){x + w - s, y + h - s, s, s}; (*n)++;
+        if (w >= h) spiral_cells(lv, n, cap, x, y, w - s, h, 3, depth + 1, min_side);
+        else        spiral_cells(lv, n, cap, x, y, w, h - s, 3, depth + 1, min_side);
+        break;
+    default: lv[*n] = (ShapeLeaf){x, y + h - s, s, s}; (*n)++;
+        if (w >= h) spiral_cells(lv, n, cap, x + s, y, w - s, h, 0, depth + 1, min_side);
+        else        spiral_cells(lv, n, cap, x, y, w, h - s, 0, depth + 1, min_side);
+        break;
+    }
+}
+
+
 static int do_gaad_shapes_encode(const char *in_wav, const char *out_png, ZephyrParams *p, int poster, int poster_h, int golden_time)
 {
     float *ch; int nch, sr; size_t frames;
     if (zephyr_wav_read(in_wav, &ch, &nch, &sr, &frames)) { fprintf(stderr, "cannot read %s\n", in_wav); return 1; }
     p->sample_rate = sr;
     int T = p->res;
+    /* pass 1: golden strip macros (the spiral read); pass 2: Fibonacci
+       spiral cells inside each macro (rotating corner cuts + golden square
+       splits) -- fractal capacity without breaking the macro spiral */
     ShapeLeaf macros[64]; int nmac = 0;
     shape_recurse(macros, &nmac, 64, 0, 0, poster, poster_h, 0);
-    /* subdivide each golden macro-shape into local cells (<= ~420 px):
-       macro boundaries carry the spiral; cells inside are local grids. */
     ShapeLeaf lv[512]; int nlv = 0;
     for (int mi = 0; mi < nmac; ++mi) {
         ShapeLeaf L = macros[mi];
-        int nx = (L.w + 419) / 420; if (nx < 1) nx = 1;
-        int ny = (L.h + 419) / 420; if (ny < 1) ny = 1;
-        for (int cy = 0; cy < ny && nlv < 512; ++cy)
-            for (int cx = 0; cx < nx && nlv < 512; ++cx) {
-                lv[nlv].x = L.x + cx * L.w / nx;
-                lv[nlv].y = L.y + cy * L.h / ny;
-                lv[nlv].w = (cx + 1) * L.w / nx - cx * L.w / nx;
-                lv[nlv].h = (cy + 1) * L.h / ny - cy * L.h / ny;
-                nlv++;
-            }
+        spiral_cells(lv, &nlv, 512, L.x, L.y, L.w, L.h, mi & 3, 0, 170);
     }
+    printf("gaad-shapes: %d macros -> %d spiral cells (canvas %dx%d)\n", nmac, nlv, poster, poster_h);
     if (!nlv) { free(ch); return 1; }
     /* per-leaf time quantum: whole seconds, >=2 s, remainder +1 s to first leaves */
     int total_s = (int)(frames / (size_t)sr);
-    int base = total_s / nlv; if (base < 2) base = 2;
+    int base = total_s / nlv; if (base < 1) base = 1;
     int rem = total_s - base * nlv;
     int nch_out = p->channels >= 4 ? 4 : 3;
-    uint16_t *canvas = (uint16_t *)calloc((size_t)poster * poster * (size_t)nch_out, sizeof(uint16_t));
+    uint16_t *canvas = (uint16_t *)calloc((size_t)poster * (size_t)poster_h * (size_t)nch_out, sizeof(uint16_t));
     uint16_t *tile = (uint16_t *)malloc(sizeof(uint16_t) * (size_t)T * T * (size_t)nch_out);
     if (!canvas || !tile) { free(ch); free(canvas); free(tile); return 1; }
     /* json sidecar path: <out>.shapes.json */
@@ -628,20 +655,24 @@ static int do_gaad_shapes_encode(const char *in_wav, const char *out_png, Zephyr
            phi^(-i/3) along spiral order, capped by cram rule (res512: 8 s,
            res1024: 16 s); reconcile TAIL-first so the head decay survives */
         int maxd = (T >= 1024) ? 16 : 8;
-        gt_k = total_s / 2; if (gt_k > nlv) gt_k = nlv; if (gt_k < 1) gt_k = 1;
+        gt_k = nlv; /* every leaf is written: no void cells */
+        if (gt_k * maxd < total_s) {
+            maxd = (total_s + gt_k - 1) / gt_k; /* cram bend: capacity first */
+            fprintf(stderr, "warning: golden-time cram bend maxd=%ds (CF>1.5)\n", maxd);
+        }
         double wsum = 0.0;
         for (int i = 0; i < gt_k; ++i) wsum += pow(0.618034, (double)i / 3.0);
         int sum = 0;
         for (int i = 0; i < gt_k; ++i) {
             gt_dsec[i] = (int)((double)total_s * pow(0.618034, (double)i / 3.0) / wsum + 0.5);
-            if (gt_dsec[i] < 2) gt_dsec[i] = 2;
+            if (gt_dsec[i] < 1) gt_dsec[i] = 1;
             if (gt_dsec[i] > maxd) gt_dsec[i] = maxd;
             sum += gt_dsec[i];
         }
         int guard = 0;
         while (sum > total_s && guard++ < 100000) {
             int bi = -1;
-            for (int i = gt_k - 1; i >= 0; --i) if (gt_dsec[i] > 2) { bi = i; break; }
+            for (int i = gt_k - 1; i >= 0; --i) if (gt_dsec[i] > 1) { bi = i; break; }
             if (bi < 0) break;
             gt_dsec[bi]--; sum--;
         }
