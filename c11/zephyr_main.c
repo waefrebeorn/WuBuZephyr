@@ -692,7 +692,7 @@ static int do_gaad_shapes_encode(const char *in_wav, const char *out_png, Zephyr
     /* json sidecar path: <out>.shapes.json */
     char jpath[1024]; snprintf(jpath, sizeof jpath, "%s.shapes.json", out_png);
     FILE *jf = fopen(jpath, "w");
-    if (jf) fprintf(jf, "{\n  \"codec\": \"Zephyr-HD GAAD shapes (C11)\",\n  \"canvas\": [%d, %d],\n  \"tile_res\": %d,\n  \"sample_rate\": %d,\n  \"channels\": %d,\n  \"tiles\": [\n", poster, poster_h, T, sr, nch);
+    if (jf) fprintf(jf, "{\n  \"codec\": \"Zephyr-HD GAAD shapes (C11)\",\n  \"canvas\": [%d, %d],\n  \"tile_res\": %d,\n  \"sample_rate\": %d,\n  \"channels\": %d, \"gate\": %d, \"depth\": %d,\n  \"tiles\": [\n", poster, poster_h, T, sr, nch, p->gate_mode, p->depth);
     size_t cursor = 0;
     int nwrote = 0;
     /* golden-time: durations decay by phi as the spiral winds inward
@@ -755,6 +755,7 @@ static int do_gaad_shapes_encode(const char *in_wav, const char *out_png, Zephyr
             snprintf(tpath, sizeof tpath, "%s_tile%02d.png", dirp, i);
         }
         int tile_ok = 1;
+        int tile_peaks[16]; int npeaks = 0; /* basin header blocks, for composite repair */
         for (int c = 0; c < nch; ++c) {
             float *segbuf = (float *)calloc(segf, sizeof(float));
             if (!segbuf) { tile_ok = 0; break; }
@@ -764,17 +765,47 @@ static int do_gaad_shapes_encode(const char *in_wav, const char *out_png, Zephyr
             free(segbuf);
             if (c == 0) {
                 if (zephyr_png_write_gen(tpath, tile, lres, lres, nch_out, tp.depth == 16 ? 16 : 8)) tile_ok = 0;
+                if ((tp.gate_mode & 4)) {
+                    float mvw = tp.depth == 16 ? 65535.0f : 255.0f;
+                    float scw = mvw / 255.0f;
+                    float s8 = 0.0f;
+                    for (int yy = 0; yy < 16; ++yy) for (int xx = 0; xx < 16; ++xx)
+                        s8 += (float)tile[((size_t)yy * lres + 8 * 16 + xx) * (size_t)nch_out];
+                    int nb = (int)(s8 / 256.0f / scw + 0.5f);
+                    if (nb < 1) nb = 1; if (nb > 16) nb = 16;
+                    npeaks = nb;
+                    for (int k = 0; k < nb; ++k) {
+                        float sum = 0.0f;
+                        for (int yy = 0; yy < 16; ++yy) for (int xx = 0; xx < 16; ++xx)
+                            sum += (float)tile[((size_t)yy * lres + (11 + k) * 16 + xx) * (size_t)nch_out];
+                        tile_peaks[k] = (int)(sum / 256.0f / scw + 0.5f);
+                    }
+                }
             }
-            /* blit tile (nearest) into leaf rect of composite */
+            /* blit tile into leaf rect of composite with AREA-AVERAGE
+               downsampling (partition-aligned): composite pixels are true
+               local averages, so block-constant ZH header values survive
+               (nearest aliasing corrupted them beyond decode; measured).
+               gaad-decode recovers the composite tier from this. */
             if (c < nch) {
                 int lx = lv[i].x, ly = lv[i].y, lw = lv[i].w, lh = lv[i].h;
                 for (int yy = 0; yy < lh; ++yy) {
-                    int ty = yy * lres / lh;
+                    int sy0 = yy * lres / lh, sy1 = (yy + 1) * lres / lh;
+                    if (sy1 <= sy0) sy1 = sy0 + 1;
+                    if (sy1 > lres) sy1 = lres;
                     for (int xx = 0; xx < lw; ++xx) {
-                        int tx = xx * lres / lw;
-                        const uint16_t *spx = tile + ((size_t)ty * lres + tx) * (size_t)nch_out;
+                        int sx0 = xx * lres / lw, sx1 = (xx + 1) * lres / lw;
+                        if (sx1 <= sx0) sx1 = sx0 + 1;
+                        if (sx1 > lres) sx1 = lres;
                         uint16_t *dpx = canvas + ((size_t)(ly + yy) * (size_t)poster + (lx + xx)) * (size_t)nch_out;
-                        for (int cc = 0; cc < nch_out; ++cc) dpx[cc] = spx[cc];
+                        int cnt = (sy1 - sy0) * (sx1 - sx0);
+                        for (int cc = 0; cc < nch_out; ++cc) {
+                            uint32_t acc = 0;
+                            for (int sy = sy0; sy < sy1; ++sy)
+                                for (int sx = sx0; sx < sx1; ++sx)
+                                    acc += tile[((size_t)sy * lres + sx) * (size_t)nch_out + cc];
+                            dpx[cc] = (uint16_t)((acc + (uint32_t)(cnt / 2)) / (uint32_t)cnt);
+                        }
                     }
                 }
             }
@@ -800,10 +831,16 @@ static int do_gaad_shapes_encode(const char *in_wav, const char *out_png, Zephyr
                 free(segbuf);
             }
         }
+        char peaks_part[1024] = "";
+        if (npeaks > 0) {
+            char *pp = peaks_part + snprintf(peaks_part, sizeof peaks_part, ", \"peaks\": [");
+            for (int k = 0; k < npeaks; ++k) pp += snprintf(pp, sizeof peaks_part - (size_t)(pp - peaks_part), "%s%d", k ? ", " : "", tile_peaks[k]);
+            snprintf(pp, sizeof peaks_part - (size_t)(pp - peaks_part), "]");
+        }
         if (jf && tile_ok) {
             const char *bn = strrchr(tpath, '/'); bn = bn ? bn + 1 : tpath;
-            fprintf(jf, "    {\"i\": %d, \"rect\": [%d, %d, %d, %d], \"start_s\": %.3f, \"dur_s\": %d, \"res\": %d, \"file\": \"%s\"%s}%s\n",
-                    i, lv[i].x, lv[i].y, lv[i].w, lv[i].h, (double)cursor / sr, dsec, lres, bn, hi_part,
+            fprintf(jf, "    {\"i\": %d, \"rect\": [%d, %d, %d, %d], \"start_s\": %.3f, \"dur_s\": %d, \"res\": %d, \"file\": \"%s\"%s%s}%s\n",
+                    i, lv[i].x, lv[i].y, lv[i].w, lv[i].h, (double)cursor / sr, dsec, lres, bn, hi_part, peaks_part,
                     (i + 1 < nlv && cursor + segf < frames) ? "," : "");
         }
         cursor += segf;
@@ -841,6 +878,185 @@ static int do_gaad_shapes_encode(const char *in_wav, const char *out_png, Zephyr
     if (rc) { fprintf(stderr, "cannot write %s\n", out_png); return 1; }
     printf("gaad-shapes encoded %d tiles -> %s (+ per-tile files + %s)\n", nwrote, out_png, jpath);
     return 0;
+}
+
+
+/* gaad-decode: composite-only recovery. Extracts each leaf rect from the
+   poster PNG (sidecar gives rects/res), nearest-resizes back to tile res,
+   decodes, concatenates. This is the lossy "poster itself" tier: exact
+   per-tile files remain the archival tier. Mono composite: for stereo
+   inputs the composite carries the LAST channel blitted (see encoder). */
+static int side_int(const char *obj, size_t len, const char *key, int *v)
+{
+    const char *k = strstr(obj, key);
+    if (!k || (size_t)(k - obj) + strlen(key) > len) return 0;
+    *v = atoi(k + strlen(key));
+    return 1;
+}
+
+/* Composite extraction resamples the ZH header blocks; corrupted res /
+   n_fft / dur fields crash decode_core (measured OOB). Repair blocks
+   0..10 from sidecar truth (res/sr/dur) + sanity clamps; flag bytes and
+   basin peaks degrade gracefully (quality, not safety). */
+static void gaad_fill_block(uint16_t *tile, int res, int pnch, int blk, uint16_t v)
+{
+    const int HH = 16;
+    for (int yy = 0; yy < HH; ++yy)
+        for (int xx = 0; xx < 16; ++xx) {
+            uint16_t *px = tile + ((size_t)yy * res + blk * 16 + xx) * (size_t)pnch;
+            px[0] = v; if (pnch > 1) px[1] = v; if (pnch > 2) px[2] = v;
+        }
+}
+
+static void gaad_repair_header(uint16_t *tile, int res, int pnch, float maxv, int sr, int dur_s,
+                               int gate, int depth, const int *peaks, int npeaks)
+{
+    const int HH = 16; /* ZY_HEADER_H in zephyr.c */
+    float sc = maxv / 255.0f;
+    int vals[11];
+    for (int blk = 0; blk < 11; ++blk) {
+        float sum = 0.0f;
+        for (int yy = 0; yy < HH; ++yy)
+            for (int xx = 0; xx < 16; ++xx)
+                sum += (float)tile[((size_t)yy * res + blk * 16 + xx) * (size_t)pnch];
+        vals[blk] = (int)(sum / (HH * 16) / sc + 0.5f);
+    }
+    vals[0] = 'Z'; vals[1] = 'H';
+    if (vals[2] != 2 && vals[2] != 3) vals[2] = 3;
+    vals[3] = (res / 16) & 0xFF; vals[4] = ((res / 16) >> 8) & 0xFF;
+    vals[5] = sr / 1000;
+    if (vals[6] != 1 && vals[6] != 2 && vals[6] != 4 && vals[6] != 8 && vals[6] != 16) vals[6] = 8;
+    if (dur_s > 0) vals[7] = dur_s;
+    if (vals[7] < 1 || vals[7] > 3600) vals[7] = dur_s > 0 ? dur_s : 4;
+    if (vals[8] < 1 || vals[8] > 16) vals[8] = 9;
+    if (gate >= 0) { /* recompute flag bytes exactly as header_write */
+        vals[9] = ((gate & 16) ? 2 : 0) | ((gate & 32) ? 8 : 0) | ((gate & 64) ? 4 : 0);
+        vals[10] = ((depth == 16) ? 1 : 0) | (pnch >= 4 ? 8 : 0) |
+                   ((gate & 1) ? 16 : 0) | ((gate & 2) ? 32 : 0) |
+                   ((gate & 4) ? 64 : 0) | ((gate & 8) ? 128 : 0);
+    }
+    for (int blk = 0; blk < 11; ++blk)
+        gaad_fill_block(tile, res, pnch, blk, (uint16_t)(vals[blk] * sc + 0.5f));
+    for (int k = 0; k < npeaks; ++k)
+        gaad_fill_block(tile, res, pnch, 11 + k, (uint16_t)(peaks[k] * sc + 0.5f));
+    if (gate >= 0 && res >= 512) {
+        int miscv = ((gate & 128) ? 128 : 0) | ((gate & 256) ? 64 : 0) |
+                    ((gate & 512) ? 32 : 0) | ((gate & 1024) ? 5 : 0);
+        gaad_fill_block(tile, res, pnch, 30, (uint16_t)(miscv * sc + 0.5f));
+    }
+}
+
+static int do_gaad_decode(const char *poster_png, const char *out_wav, int gl_iters)
+{
+    char sidepath[1024];
+    snprintf(sidepath, sizeof sidepath, "%s.shapes.json", poster_png);
+    FILE *jf = fopen(sidepath, "rb");
+    if (!jf) { fprintf(stderr, "cannot open sidecar %s\n", sidepath); return 1; }
+    fseek(jf, 0, SEEK_END);
+    long jlen = ftell(jf);
+    fseek(jf, 0, SEEK_SET);
+    char *txt = (char *)malloc((size_t)jlen + 1);
+    if (!txt) { fclose(jf); return 1; }
+    if (fread(txt, 1, (size_t)jlen, jf) != (size_t)jlen) { free(txt); fclose(jf); return 1; }
+    txt[jlen] = 0;
+    fclose(jf);
+    int sr = 48000, gate = -1, depth = 8;
+    side_int(txt, (size_t)jlen, "\"sample_rate\": ", &sr);
+    side_int(txt, (size_t)jlen, "\"gate\": ", &gate);
+    side_int(txt, (size_t)jlen, "\"depth\": ", &depth);
+
+    uint16_t *canvas; int pw, ph, pnch, pdepth;
+    if (zephyr_png_read_gen(poster_png, &canvas, &pw, &ph, &pnch, &pdepth)) {
+        fprintf(stderr, "cannot read %s\n", poster_png); free(txt); return 1;
+    }
+    float maxv = pdepth == 16 ? 65535.0f : 255.0f;
+    float *all = NULL; size_t alln = 0, allcap = 0;
+    int ntiles = 0, nfail = 0;
+    const char *cur = txt;
+    while (cur < txt + jlen && (cur = strstr(cur, "\"i\": ")) != NULL) {
+        const char *end = strstr(cur, "},");
+        int last = 0;
+        if (!end) { end = txt + jlen; last = 1; }
+        size_t olen = (size_t)(end - cur);
+        int rx, ry, rw, rh, res, dur_s = 0;
+        side_int(cur, olen, "\"dur_s\": ", &dur_s);
+        const char *rk = strstr(cur, "\"rect\": [");
+        if (!rk || (size_t)(rk - cur) > olen ||
+            sscanf(rk + strlen("\"rect\": ["), "%d, %d, %d, %d]", &rx, &ry, &rw, &rh) != 4 ||
+            !side_int(cur, olen, "\"res\": ", &res)) { cur = end + 1; continue; }
+        if (rx < 0 || ry < 0 || rw <= 0 || rh <= 0 || res <= 0 ||
+            rx + rw > pw || ry + rh > ph) { cur = end + 1; continue; }
+        uint16_t *tile = (uint16_t *)malloc(sizeof(uint16_t) * (size_t)res * res * (size_t)pnch);
+        if (!tile) break;
+        /* bilinear upsample: nearest resampling corrupts the block-averaged
+           ZH header (measured: garbage res -> OOB read in decode_core);
+           bilinear preserves block-constant header values */
+        for (int yy = 0; yy < res; ++yy) {
+            float fy = ((yy + 0.5f) * (float)rh / (float)res) - 0.5f;
+            int y0 = (int)floorf(fy); float wy = fy - (float)y0;
+            int ya = y0 < 0 ? 0 : y0, yb = y0 + 1 >= rh ? rh - 1 : y0 + 1;
+            if (ya < 0) ya = 0;
+            for (int xx = 0; xx < res; ++xx) {
+                float fx = ((xx + 0.5f) * (float)rw / (float)res) - 0.5f;
+                int x0 = (int)floorf(fx); float wx = fx - (float)x0;
+                int xa = x0 < 0 ? 0 : x0, xb = x0 + 1 >= rw ? rw - 1 : x0 + 1;
+                if (xa < 0) xa = 0;
+                const uint16_t *p00 = canvas + ((size_t)(ry + ya) * pw + (rx + xa)) * (size_t)pnch;
+                const uint16_t *p01 = canvas + ((size_t)(ry + ya) * pw + (rx + xb)) * (size_t)pnch;
+                const uint16_t *p10 = canvas + ((size_t)(ry + yb) * pw + (rx + xa)) * (size_t)pnch;
+                const uint16_t *p11 = canvas + ((size_t)(ry + yb) * pw + (rx + xb)) * (size_t)pnch;
+                uint16_t *dst = tile + ((size_t)yy * res + xx) * (size_t)pnch;
+                for (int c = 0; c < pnch; ++c) {
+                    float v = (p00[c] * (1 - wx) + p01[c] * wx) * (1 - wy)
+                            + (p10[c] * (1 - wx) + p11[c] * wx) * wy;
+                    if (v < 0) v = 0;
+                    if (v > (float)maxv) v = maxv;
+                    dst[c] = (uint16_t)(v + 0.5f);
+                }
+            }
+        }
+        int tpeaks[16]; int ntp = 0;
+        const char *pk = strstr(cur, "\"peaks\": [");
+        if (pk && (size_t)(pk - cur) < olen) {
+            const char *pp = pk + strlen("\"peaks\": [");
+            while (ntp < 16 && *pp && *pp != ']') {
+                char *ep = NULL;
+                long v = strtol(pp, &ep, 10);
+                if (ep == pp) break;
+                tpeaks[ntp++] = (int)v;
+                pp = ep;
+                while (*pp == ' ' || *pp == ',') ++pp;
+            }
+        }
+        gaad_repair_header(tile, res, pnch, maxv, sr, dur_s, gate, depth, tpeaks, ntp);
+        ZephyrParams p; memset(&p, 0, sizeof p);
+        p.res = res; p.depth = pdepth; p.channels = pnch; p.sample_rate = sr; p.gl_iters = gl_iters;
+        size_t frames = zephyr_tile_samples(tile, res, pnch, maxv);
+        if (!frames) frames = (size_t)sr * 4;
+        float *seg = (float *)malloc(sizeof(float) * frames);
+        if (!seg || zephyr_decode_gen(&p, tile, seg)) {
+            nfail++;
+        } else {
+            if (alln + frames > allcap) {
+                allcap = (alln + frames) * 2 + 1024;
+                float *na = (float *)realloc(all, sizeof(float) * allcap);
+                if (!na) { free(seg); free(tile); break; }
+                all = na;
+            }
+            memcpy(all + alln, seg, sizeof(float) * frames);
+            alln += frames;
+            ntiles++;
+        }
+        free(seg); free(tile);
+        if (last) break;
+        cur = end + 1;
+    }
+    free(canvas); free(txt);
+    if (!alln) { fprintf(stderr, "gaad-decode: no tiles decoded\n"); free(all); return 1; }
+    int rc = zephyr_wav_write(out_wav, all, 1, sr, alln, 1);
+    printf("gaad-decode: %d tiles (%d failed) -> %s (%zu frames)\n", ntiles, nfail, out_wav, alln);
+    free(all);
+    return rc ? 1 : 0;
 }
 
 static int do_quat_encode(const char *in_wav, const char *out_png, ZephyrParams *p)
@@ -1144,6 +1360,7 @@ int main(int argc, char **argv)
     if (!strcmp(cmd, "poster-encode")) return do_poster_encode(in, out, &p, poster_px);
     if (!strcmp(cmd, "poster-decode")) return do_poster_decode(in, out, &p);
     if (!strcmp(cmd, "gaad-shapes")) return do_gaad_shapes_encode(in, out, &p, poster_px, poster_h, golden_time, layout_hilbert, mixed_res, octave);
+    if (!strcmp(cmd, "gaad-decode")) return do_gaad_decode(in, out, p.gl_iters);
     if (!strcmp(cmd, "quat-encode")) return do_quat_encode(in, out, &p);
     if (!strcmp(cmd, "quat-decode")) return do_quat_decode(in, out, &p);
     if (!strcmp(cmd, "quat-vision")) return do_quat_vision(in, out);
