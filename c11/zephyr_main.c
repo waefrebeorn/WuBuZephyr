@@ -857,6 +857,10 @@ static int poster_sidecar_val(const char *txt, const char *key)
 /* ---- quat-vision: smoothed quaternion-direction identity render ---- */
 static int do_quat_vision(const char *in_png, const char *out_png)
 {
+    /* v2 (Marshall stereo-sonogram recipe): brightness = |LR| dB (80 dB clip),
+       hue = IID ((|L|-|R|)/(|L|+|R|), smoothed), saturation = IPD coherence
+       (smoothed L*conj(R) vector length / smoothed |L||R|; diffuse = grey).
+       v1 (quaternion direction hue) measured grey/black noise -- discarded. */
     uint16_t *img; int W, H, nch, depth;
     if (zephyr_png_read_gen(in_png, &img, &W, &H, &nch, &depth)) { fprintf(stderr, "cannot read %s\n", in_png); return 1; }
     if (nch != 4 || depth != 16) { fprintf(stderr, "quat-vision needs RGBA16 quat tile\n"); free(img); return 1; }
@@ -869,65 +873,70 @@ static int do_quat_vision(const char *in_png, const char *out_png)
     for (size_t i = 0; i < N; ++i)
         for (int c = 0; c < 4; ++c) pl[c][i] = (float)img[i * 4 + c] / 65535.0f * 2.0f - 1.0f;
     free(img);
-    /* magnitude-weighted box blur (3 passes, r=2, separable) of vector part */
-    float *mag = (float *)malloc(sizeof(float) * N);
-    float *acc[3];
-    for (int c = 0; c < 3; ++c) acc[c] = (float *)malloc(sizeof(float) * N);
-    if (!mag || !acc[0] || !acc[1] || !acc[2]) { fprintf(stderr, "oom\n"); return 1; }
+    float *magLR = (float *)malloc(sizeof(float) * N);
+    float *iidw = (float *)malloc(sizeof(float) * N);
+    float *pv = (float *)malloc(sizeof(float) * N);
+    float *qv = (float *)malloc(sizeof(float) * N);
+    float *wv = (float *)malloc(sizeof(float) * N);
+    if (!magLR || !iidw || !pv || !qv || !wv) { fprintf(stderr, "oom\n"); return 1; }
+    float mmax = 0.0f;
     for (size_t i = 0; i < N; ++i) {
-        float s2 = 0.0f;
-        for (int c = 0; c < 4; ++c) s2 += pl[c][i] * pl[c][i];
-        mag[i] = sqrtf(s2) + 1e-9f;
+        float lre = pl[0][i], lim = pl[1][i], rre = pl[2][i], rim = pl[3][i];
+        float mL = sqrtf(lre * lre + lim * lim), mR = sqrtf(rre * rre + rim * rim);
+        float mLR = sqrtf(mL * mL + mR * mR) + 1e-9f;
+        magLR[i] = mLR;
+        if (mLR > mmax) mmax = mLR;
+        iidw[i] = (mL - mR) / (mL + mR + 1e-12f) * mLR;
+        pv[i] = lre * rre + lim * rim;
+        qv[i] = lim * rre - lre * rim;
+        wv[i] = mL * mR;
     }
-    for (int c = 0; c < 3; ++c)
-        for (size_t i = 0; i < N; ++i) acc[c][i] = pl[c + 1][i] * mag[i];
     free(pl[0]); free(pl[1]); free(pl[2]); free(pl[3]);
-    /* separable box blur, in place per pass via temp row/col buffers */
+    if (mmax <= 0) mmax = 1.0f;
+    /* separable box blur, 3 passes r=2, over feature planes */
     {
         const int R = 2;
         float *tmp = (float *)malloc(sizeof(float) * N);
-        float **planes[4]; (void)planes;
-        float *all[4] = { acc[0], acc[1], acc[2], mag };
+        float *all[5] = { iidw, pv, qv, wv, magLR };
         for (int pass = 0; pass < 3; ++pass)
-            for (int pi = 0; pi < 4; ++pi) {
-                float *a = all[pi];
-                for (int y = 0; y < H; ++y) { /* horizontal */
+            for (int pi = 0; pi < 5; ++pi) {
+                float *aa = all[pi];
+                for (int y = 0; y < H; ++y) {
                     float run = 0.0f;
-                    for (int x = -R; x <= R; ++x) { int xx = x < 0 ? 0 : (x >= W ? W - 1 : x); run += a[(size_t)y * W + xx]; }
+                    for (int x = -R; x <= R; ++x) { int xx = x < 0 ? 0 : (x >= W ? W - 1 : x); run += aa[(size_t)y * W + xx]; }
                     for (int x = 0; x < W; ++x) {
                         tmp[(size_t)y * W + x] = run / (float)(2 * R + 1);
                         int xa = x - R < 0 ? 0 : x - R, xb = x + R + 1 >= W ? W - 1 : x + R + 1;
-                        run += a[(size_t)y * W + xb] - a[(size_t)y * W + xa];
+                        run += aa[(size_t)y * W + xb] - aa[(size_t)y * W + xa];
                     }
                 }
-                memcpy(a, tmp, sizeof(float) * N);
-                for (int x = 0; x < W; ++x) { /* vertical */
+                memcpy(aa, tmp, sizeof(float) * N);
+                for (int x = 0; x < W; ++x) {
                     float run = 0.0f;
-                    for (int y = -R; y <= R; ++y) { int yy = y < 0 ? 0 : (y >= H ? H - 1 : y); run += a[(size_t)yy * W + x]; }
+                    for (int y = -R; y <= R; ++y) { int yy = y < 0 ? 0 : (y >= H ? H - 1 : y); run += aa[(size_t)yy * W + x]; }
                     for (int y = 0; y < H; ++y) {
                         tmp[(size_t)y * W + x] = run / (float)(2 * R + 1);
                         int ya = y - R < 0 ? 0 : y - R, yb = y + R + 1 >= H ? H - 1 : y + R + 1;
-                        run += a[(size_t)yb * W + x] - a[(size_t)ya * W + x];
+                        run += aa[(size_t)yb * W + x] - aa[(size_t)ya * W + x];
                     }
                 }
-                memcpy(a, tmp, sizeof(float) * N);
+                memcpy(aa, tmp, sizeof(float) * N);
             }
         free(tmp);
     }
-    float mmax = 0.0f;
-    for (size_t i = 0; i < N; ++i) if (mag[i] > mmax) mmax = mag[i];
-    if (mmax <= 0) mmax = 1.0f;
     uint16_t *out = (uint16_t *)malloc(sizeof(uint16_t) * N * 3);
     if (!out) { fprintf(stderr, "oom\n"); return 1; }
     for (size_t i = 0; i < N; ++i) {
-        float vx = acc[0][i] / (mag[i] + 1e-9f), vy = acc[1][i] / (mag[i] + 1e-9f), vz = acc[2][i] / (mag[i] + 1e-9f);
-        float vl = sqrtf(vx * vx + vy * vy + vz * vz);
-        float hue = atan2f(vz, vx) / 6.28318530f; if (hue < 0) hue += 1.0f;
-        float sat = vl > 1.0f ? 1.0f : vl;
-        float db = 20.0f * log10f(mag[i] / mmax + 1e-12f);
-        float val = db < -100.0f ? 0.0f : powf((db + 100.0f) / 100.0f, 0.7f);
+        float iid = iidw[i] / (magLR[i] + 1e-12f);
+        if (iid > 1.0f) iid = 1.0f; if (iid < -1.0f) iid = -1.0f;
+        float coh = sqrtf(pv[i] * pv[i] + qv[i] * qv[i]) / (wv[i] + 1e-12f);
+        if (coh > 1.0f) coh = 1.0f;
+        float db = 20.0f * log10f(magLR[i] / mmax + 1e-12f);
+        float hue = 0.58f - 0.33f * iid;
+        float sat = 0.15f + 0.85f * coh;
+        float val = db < -80.0f ? 0.0f : powf((db + 80.0f) / 80.0f, 0.7f);
         float rr, gg, bb;
-        {   /* local HSV->RGB (zephyr.c hsv2rgb is static there) */
+        {
             float hh = hue * 6.0f; int si = (int)hh % 6; float ff = hh - (int)hh;
             float pp = val * (1.0f - sat), qq = val * (1.0f - ff * sat), tt = val * (1.0f - (1.0f - ff) * sat);
             switch (si) {
@@ -941,7 +950,7 @@ static int do_quat_vision(const char *in_png, const char *out_png)
         }
         out[i * 3 + 0] = (uint16_t)(rr * 255.0f); out[i * 3 + 1] = (uint16_t)(gg * 255.0f); out[i * 3 + 2] = (uint16_t)(bb * 255.0f);
     }
-    free(mag); free(acc[0]); free(acc[1]); free(acc[2]);
+    free(magLR); free(iidw); free(pv); free(qv); free(wv);
     int rc = zephyr_png_write_gen(out_png, out, W, H, 3, 8);
     free(out);
     if (rc) { fprintf(stderr, "cannot write %s\n", out_png); return 1; }
