@@ -192,6 +192,7 @@ MIT — see [LICENSE](LICENSE).
 | 1024 | `--gate 1024` | readability | 50 dB basin window + noise-floor guard (implies basin bit; with 32+8 = 1068) |
 | 2048 | `--gate 2048` | cividis | CVD-safe blue->yellow thermal ramp (implies thermal bit; +1024+32+8+4 = 3116) |
 | 4096 | `--gate 4096` | hilbert-fold | in-tile Hilbert-curve feature permutation, exact inverse decode (lossless; +1068 = 5164) |
+| 8192 | `--gate 8192` | oklab-plasma | plasma anchors interpolated in Oklab perceptual space (implies thermal bit) |
 
 Recommended readable config: `--gate 1068 --depth16` (thermal spectrogram
 tiles humans/VLMs can read; fidelity-neutral). Fidelity config:

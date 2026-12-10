@@ -97,7 +97,7 @@ everywhere; gate3+GL8@512 spec unchanged (GL earns at 1024, see
 SQAM table above). Verdicts: resolution is the fidelity lever
 (+3…+11 dB); every pack mode is fidelity-neutral except pred
 (dominated, −1…−5 dB); 8 s tiles @1024 work after the header-sized
-decode fix (glockenspiel 8 s: 5.71 dB @1024, corr 0.969).
+decode fix (bench_matrix v2 glockenspiel 8 s: 9.53 dB @1024, corr 0.985; earlier manual segment read 5.71).
 
 ### Bitrate-compression survival (JPEG q95→q50, song excerpt)
 
