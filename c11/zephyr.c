@@ -378,6 +378,12 @@ static void gl_polish(Spec *sp, int n_fft, int hop, size_t len, int iters, int u
        With zero stored phase this yields a consistent-magnitude starting
        waveform (all-zero phase ISTFTs to an impulse train whose STFT
        magnitude is smeared -- GL cannot recover from that alone). */
+    /* early stop: GL error plateaus long before 64 iters on composite-tier
+       magnitudes; stop when relative magnitude-error improvement < 0.5%
+       (min 6 iters). ZY_GL_EARLYSTOP=0 disables (A/B + regression). */
+    int early_stop = 1;
+    { const char *es = getenv("ZY_GL_EARLYSTOP"); if (es && es[0] == '0') early_stop = 0; }
+    double prev_err = 0;
     for (int it = 0; it < iters; ++it) {
         if (use_map) { if (istft_run_map(sp, n_fft, len, y)) break; }
         else if (istft_run(sp, n_fft, hop, cap, y)) break;
@@ -385,14 +391,21 @@ static void gl_polish(Spec *sp, int n_fft, int hop, size_t len, int iters, int u
         if (use_map) { if (stft_run_map(y, len, n_fft, sp->frames, &ns)) break; }
         else if (stft_run(y, cap, n_fft, hop, &ns)) break;
         int nf = ns.frames < sp->frames ? ns.frames : sp->frames;
+        double err_num = 0, err_den = 0;
         for (int i = 0; i < sp->bins * nf; ++i) {
             /* project consistent phase onto the model magnitude (classic GL):
                direction from the re-analysed frame, magnitude stays model's */
             float p = atan2f(ns.sinp[i], ns.cosp[i]);
             sp->sinp[i] = sinf(p); sp->cosp[i] = cosf(p);
+            err_num += fabs((double)ns.mag[i] - sp->mag[i]);
+            err_den += sp->mag[i];
         }
-        (void)0;
         spec_free(&ns);
+        if (early_stop) {
+            double err = err_den > 0 ? err_num / err_den : 0;
+            if (it >= 5 && prev_err > 0 && (prev_err - err) < prev_err * 0.005) break;
+            prev_err = err;
+        }
     }
     free(y);
 }
