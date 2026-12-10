@@ -90,6 +90,12 @@ MODES = [
     ("base1024",   ['--res', '1024'], 0),
     ("readable1068", ['--res', '512', '--gate', '1068', '--depth16'], 0),
     ("readable1068d8", ['--res', '512', '--gate', '1068'], 0),
+    ("cividis3116", ['--res', '512', '--gate', '3116', '--depth16'], 0),
+    ("oklab9260", ['--res', '512', '--gate', '9260', '--depth16'], 0),
+    ("hilbert5164", ['--res', '512', '--gate', '5164', '--depth16'], 0),
+    ("res256read", ['--res', '256', '--gate', '1068', '--depth16'], 0),
+    ("cividis3116d8", ['--res', '512', '--gate', '3116'], 0),
+    ("oklab9260d8", ['--res', '512', '--gate', '9260'], 0),
 ]
 TRANSPORTS = ['png', 'jpg444q95', 'jpg420q82', 'jpg420q75', 'jpg420q82_half', 'webp85', 'webplossless']
 
@@ -104,7 +110,7 @@ def main():
             for tr in TRANSPORTS:
                 if mname == 'base1024' and tr == 'webp85':
                     continue  # runtime bound
-                if tr == 'webplossless' and mname != 'readable1068d8':
+                if tr == 'webplossless' and mname not in ('readable1068d8', 'cividis3116d8', 'oklab9260d8'):
                     continue  # alpha tier only (depth8 so PIL round-trip is depth-consistent)
                 png2, _ = transport(tile, tr)
                 m = decode_metrics(png2, sig, gl)
