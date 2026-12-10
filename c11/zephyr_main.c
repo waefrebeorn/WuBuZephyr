@@ -226,6 +226,20 @@ static int do_atmos_encode(const char *in_wav, const char *out_png, ZephyrParams
             }
     }
     free(ch); free(tile);
+    /* fractal fill: empty grid slots get a nearest-scaled copy of the whole
+       atlas (the redundancy cue) instead of black voids */
+    for (int c = nch; c < rows * ZY_GRID_COLS; ++c) {
+        int r = c / ZY_GRID_COLS, cc = c % ZY_GRID_COLS;
+        for (int yy = 0; yy < p->res; ++yy) {
+            int sy = (int)((long long)yy * ah / p->res);
+            for (int xx = 0; xx < p->res; ++xx) {
+                int sx = (int)((long long)xx * aw / p->res);
+                memcpy(atlas + ((size_t)(ZY_CURR_H + r * p->res + yy) * aw + cc * p->res + xx) * (size_t)nch_out,
+                       atlas + ((size_t)sy * aw + sx) * (size_t)nch_out,
+                       sizeof(uint16_t) * (size_t)nch_out);
+            }
+        }
+    }
     int rc = zephyr_png_write_gen(out_png, atlas, aw, ah, nch_out, p->depth == 16 ? 16 : 8);
     free(atlas);
     if (rc) { free(peaks); return 1; }
