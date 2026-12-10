@@ -190,6 +190,8 @@ MIT — see [LICENSE](LICENSE).
 | 32 | `--gate 32` | thermal | plasma-RGB magnitude + alpha=phase (RGBA; needs alpha-capable transport: PNG/WebP) |
 | 64 | `--gate 64` | grey-mag | R=G=B=magnitude; survives JPEG 4:2:0 spectrally (+ `--gl 64` decode) |
 | 1024 | `--gate 1024` | readability | 50 dB basin window + noise-floor guard (implies basin bit; with 32+8 = 1068) |
+| 2048 | `--gate 2048` | cividis | CVD-safe blue->yellow thermal ramp (implies thermal bit; +1024+32+8+4 = 3116) |
+| 4096 | `--gate 4096` | hilbert-fold | in-tile Hilbert-curve feature permutation, exact inverse decode (lossless; +1068 = 5164) |
 
 Recommended readable config: `--gate 1068 --depth16` (thermal spectrogram
 tiles humans/VLMs can read; fidelity-neutral). Fidelity config:
@@ -232,4 +234,12 @@ killer); thermal packs need alpha (PNG/WebP-lossless parity); grey-mag
 Stereo spatial pack: `quat-encode`/`quat-decode` (Q = L + jR, RGBA16,
 27.3 dB round-trip) and `quat-vision` (Marshall mapping: brightness =
 magnitude, hue = IID pan, saturation = IPD coherence, log-freq warp).
+
+Recovery tiers, best to last resort: octave hi-res companions >
+exact per-tile files > composite-only `gaad-decode poster.png out.wav`
+(sidecar gate/peaks repair the ZH header; spectral envelope + level
+recover, waveform phase does not survive composite downsampling).
+Teaching aid: `refstrip` / `--ref-margin` renders six known tokens
+(silence/tones/harmonics/noise/clicks) through the identical pipeline
+as a few-shot reference strip beside any poster.
 
