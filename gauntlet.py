@@ -7,7 +7,7 @@ import numpy as np
 import soundfile as sf
 from PIL import Image
 
-BIN = "/tmp/zephyr_bin3"
+BIN = "/tmp/zephyr_cur"
 SR = 48000
 OUT = "/tmp/gauntlet"
 os.makedirs(OUT, exist_ok=True)
@@ -57,6 +57,11 @@ def transport(png, kind):
     """returns (path_to_png_for_decode, label)"""
     if kind == 'png':
         return png, kind
+    if kind == 'webplossless':
+        im0 = Image.open(png).convert('RGBA')
+        im0.save(f"{OUT}/t.webp", lossless=True, method=6)
+        Image.open(f"{OUT}/t.webp").convert('RGBA').save(f"{OUT}/t.png")
+        return f"{OUT}/t.png", kind
     im = Image.open(png).convert('RGB')
     p = f"{OUT}/t.jpg"
     if kind == 'jpg444q95':
@@ -83,8 +88,10 @@ MODES = [
     ("grey512",    ['--res', '512', '--gate', '64'], 64),
     ("jsafe512",   ['--res', '512', '--gate', '16'], 64),
     ("base1024",   ['--res', '1024'], 0),
+    ("readable1068", ['--res', '512', '--gate', '1068', '--depth16'], 0),
+    ("readable1068d8", ['--res', '512', '--gate', '1068'], 0),
 ]
-TRANSPORTS = ['png', 'jpg444q95', 'jpg420q82', 'jpg420q75', 'jpg420q82_half', 'webp85']
+TRANSPORTS = ['png', 'jpg444q95', 'jpg420q82', 'jpg420q75', 'jpg420q82_half', 'webp85', 'webplossless']
 
 def main():
     sigs = make_signals()
@@ -97,6 +104,8 @@ def main():
             for tr in TRANSPORTS:
                 if mname == 'base1024' and tr == 'webp85':
                     continue  # runtime bound
+                if tr == 'webplossless' and mname != 'readable1068d8':
+                    continue  # alpha tier only (depth8 so PIL round-trip is depth-consistent)
                 png2, _ = transport(tile, tr)
                 m = decode_metrics(png2, sig, gl)
                 if m is None:
