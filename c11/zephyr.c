@@ -500,6 +500,60 @@ static void plasma_rgb(float x, float *r, float *g, float *b)
     *g = ZY_PLASMA[k][1] + (ZY_PLASMA[k + 1][1] - ZY_PLASMA[k][1]) * f;
     *b = ZY_PLASMA[k][2] + (ZY_PLASMA[k + 1][2] - ZY_PLASMA[k][2]) * f;
 }
+/* Oklab-interpolated plasma: same 6 sRGB anchors, interpolation in
+   Oklab (perceptually uniform; Ottosson 2020) instead of sRGB. Anchors
+   below are the Oklab coordinates of ZY_PLASMA. */
+static const float ZY_PLASMA_OKL[6][3] = {
+    {0.2925f, -0.0083f, -0.1875f}, {0.4487f, 0.1518f, -0.1608f},
+    {0.5939f, 0.1718f, 0.0041f}, {0.7019f, 0.1189f, 0.0956f},
+    {0.8473f, 0.0246f, 0.1347f}, {0.9437f, -0.0778f, 0.1889f}};
+
+static float zy_gamma_enc(float c)
+{
+    if (c <= 0.0f) return 0.0f;
+    if (c <= 0.0031308f) return 12.92f * c;
+    return 1.055f * powf(c, 1.0f / 2.4f) - 0.055f;
+}
+
+static void plasma_oklab_rgb(float x, float *r, float *g, float *b)
+{
+    x = clampf(x, 0.0f, 1.0f) * 5.0f;
+    int k = (int)x; if (k > 4) k = 4;
+    float f = x - (float)k;
+    float L = ZY_PLASMA_OKL[k][0] + (ZY_PLASMA_OKL[k + 1][0] - ZY_PLASMA_OKL[k][0]) * f;
+    float A = ZY_PLASMA_OKL[k][1] + (ZY_PLASMA_OKL[k + 1][1] - ZY_PLASMA_OKL[k][1]) * f;
+    float B = ZY_PLASMA_OKL[k][2] + (ZY_PLASMA_OKL[k + 1][2] - ZY_PLASMA_OKL[k][2]) * f;
+    float l = L + 0.3963377774f * A + 0.2158037573f * B;
+    float m = L - 0.1055613458f * A - 0.0638541728f * B;
+    float s = L - 0.0894841775f * A - 1.2914855480f * B;
+    l = l * l * l; m = m * m * m; s = s * s * s;
+    float lr = 4.0767416621f * l - 3.3077115913f * m + 0.2309699292f * s;
+    float lg = -1.2684380046f * l + 2.6097574011f * m - 0.3413193965f * s;
+    float lb = -0.0041960863f * l - 0.7034186147f * m + 1.7076147010f * s;
+    *r = clampf(zy_gamma_enc(lr), 0.0f, 1.0f);
+    *g = clampf(zy_gamma_enc(lg), 0.0f, 1.0f);
+    *b = clampf(zy_gamma_enc(lb), 0.0f, 1.0f);
+}
+
+static float plasma_oklab_invert(float r, float g, float b)
+{
+    static float LUT[257][3];
+    static int built = 0;
+    if (!built) {
+        for (int i = 0; i <= 256; ++i)
+            plasma_oklab_rgb((float)i / 256.0f, &LUT[i][0], &LUT[i][1], &LUT[i][2]);
+        built = 1;
+    }
+    int best_i = 0;
+    float best_d = 1e30f;
+    for (int i = 0; i <= 256; ++i) {
+        float dr = LUT[i][0] - r, dg = LUT[i][1] - g, db = LUT[i][2] - b;
+        float d = dr * dr + dg * dg + db * db;
+        if (d < best_d) { best_d = d; best_i = i; }
+    }
+    return (float)best_i / 256.0f;
+}
+
 static float plasma_invert(float r, float g, float b)
 {
     /* static LUT + coarse(step 8) to fine(+/-8) nearest search: ~30x fewer
@@ -628,7 +682,7 @@ static void header_write(uint16_t *rgb, int w, int nch, float maxv, const Zephyr
         for (int yy = 0; yy < ZY_HEADER_H; ++yy)
             for (int xx = 0; xx < 16; ++xx) {
                 uint16_t *px = rgb + ((size_t)yy * w + 30 * 16 + xx) * (size_t)nch;
-                int miscv = ((p->gate_mode & 128) ? 128 : 0) | ((p->gate_mode & 256) ? 64 : 0) | ((p->gate_mode & 512) ? 32 : 0) | ((p->gate_mode & 2048) ? 16 : 0) | ((p->gate_mode & 4096) ? 2 : 0) | ((p->gate_mode & 1024) ? 5 : 0); /* bit4=cividis bit1=hilbert-fold; low nibble: basin window code (5=50dB) */
+                int miscv = ((p->gate_mode & 128) ? 128 : 0) | ((p->gate_mode & 256) ? 64 : 0) | ((p->gate_mode & 512) ? 32 : 0) | ((p->gate_mode & 2048) ? 16 : 0) | ((p->gate_mode & 8192) ? 8 : 0) | ((p->gate_mode & 4096) ? 2 : 0) | ((p->gate_mode & 1024) ? 5 : 0); /* bit4=cividis bit1=hilbert-fold; low nibble: basin window code (5=50dB) */
                 uint16_t mv = (uint16_t)(miscv * sc + 0.5f);
                 px[0] = px[1] = px[2] = mv;
             }
@@ -676,7 +730,7 @@ static int header_read(const uint16_t *rgb, int w, int nch, float maxv, ZephyrPa
         p->pred = (f2 & 2) ? 1 : 0;
         p->alpha_mode = (f2 & 4) ? 1 : 0;
         p->channels = (f2 & 8) ? 4 : 3;
-        p->gate_mode = ((f2 & 16) ? 1 : 0) | ((f2 & 32) ? 2 : 0) | ((f2 & 64) ? 4 : 0) | ((f2 & 128) ? 8 : 0) | ((vals[9] & 2) ? 16 : 0) | ((vals[9] & 8) ? 32 : 0) | ((vals[9] & 4) ? 64 : 0) | ((misc31 & 128) ? 128 : 0) | ((misc31 & 64) ? 256 : 0) | ((misc31 & 32) ? 512 : 0) | ((misc31 & 4) ? 1024 : 0) | ((misc31 & 16) ? 2048 : 0) | ((misc31 & 2) ? 4096 : 0);
+        p->gate_mode = ((f2 & 16) ? 1 : 0) | ((f2 & 32) ? 2 : 0) | ((f2 & 64) ? 4 : 0) | ((f2 & 128) ? 8 : 0) | ((vals[9] & 2) ? 16 : 0) | ((vals[9] & 8) ? 32 : 0) | ((vals[9] & 4) ? 64 : 0) | ((misc31 & 128) ? 128 : 0) | ((misc31 & 64) ? 256 : 0) | ((misc31 & 32) ? 512 : 0) | ((misc31 & 4) ? 1024 : 0) | ((misc31 & 16) ? 2048 : 0) | ((misc31 & 2) ? 4096 : 0) | ((misc31 & 8) ? 8192 : 0);
     }
     return 1;
 }
@@ -751,6 +805,7 @@ static int encode_core(const ZephyrParams *p_in, const float *samples, size_t n,
     for (int k = 0; k < 16; ++k) basin_peak_db[k] = -140.0f;
     if (p.gate_mode & 1024) p.gate_mode |= 4; /* readability pack implies basin-norm */
     if (p.gate_mode & 2048) p.gate_mode |= 32; /* cividis implies thermal RGBA */
+    if (p.gate_mode & 8192) p.gate_mode |= 32; /* oklab-plasma implies thermal RGBA */
     float basin_win = (p.gate_mode & 1024) ? 50.0f : 100.0f;
     for (int k = 0; k < nb; ++k) {
         int y0, y1, b0, b1;
@@ -910,7 +965,8 @@ static int encode_core(const ZephyrParams *p_in, const float *samples, size_t n,
                     } else if ((p.gate_mode & 32) && nch == 4) {
                         /* thermal identity: RGB = plasma(dbn) or cividis(dbn), A = phase angle */
                         float tr, tg, tb;
-                        if (p.gate_mode & 2048) cividis_rgb(dbn, &tr, &tg, &tb);
+                        if (p.gate_mode & 8192) plasma_oklab_rgb(dbn, &tr, &tg, &tb);
+                        else if (p.gate_mode & 2048) cividis_rgb(dbn, &tr, &tg, &tb);
                         else plasma_rgb(dbn, &tr, &tg, &tb);
                         px[0] = (uint16_t)(tr * maxv + 0.5f);
                         px[1] = (uint16_t)(tg * maxv + 0.5f);
@@ -1492,7 +1548,9 @@ static int decode_core(const ZephyrParams *p_in, const uint16_t *rgb, float *sam
                     float dbn = clampf(imgp[0][ii], 0.0f, 1.0f);
                     float therm_s = 0.0f, therm_c = 1.0f; int therm_on = 0;
                     if ((p.gate_mode & 32) && imgp3) {
-                        dbn = (p.gate_mode & 2048)
+                        dbn = (p.gate_mode & 8192)
+                            ? plasma_oklab_invert(imgp[0][ii], imgp[1][ii], imgp[2][ii])
+                            : (p.gate_mode & 2048)
                             ? cividis_invert(imgp[0][ii], imgp[1][ii], imgp[2][ii])
                             : plasma_invert(imgp[0][ii], imgp[1][ii], imgp[2][ii]);
                         float ang = imgp3[ii] * 6.28318530f - 3.14159265f;

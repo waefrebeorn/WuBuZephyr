@@ -1033,8 +1033,8 @@ static void gaad_repair_header(uint16_t *tile, int res, int pnch, float maxv, in
         gaad_fill_block(tile, res, pnch, 11 + k, (uint16_t)(peaks[k] * sc + 0.5f));
     if (gate >= 0 && res >= 512) {
         int miscv = ((gate & 128) ? 128 : 0) | ((gate & 256) ? 64 : 0) |
-                    ((gate & 512) ? 32 : 0) | ((gate & 2048) ? 16 : 0) |
-                    ((gate & 4096) ? 2 : 0) | ((gate & 1024) ? 4 : 0); /* bit2=basin50, bit1=hilbert */
+                    ((gate & 512) ? 32 : 0) | ((gate & 2048) ? 16 : 0) | ((gate & 8192) ? 8 : 0) |
+                    ((gate & 4096) ? 2 : 0) | ((gate & 1024) ? 4 : 0); /* bit3=oklab bit2=basin50 bit1=hilbert */
         gaad_fill_block(tile, res, pnch, 30, (uint16_t)(miscv * sc + 0.5f));
     }
 }
