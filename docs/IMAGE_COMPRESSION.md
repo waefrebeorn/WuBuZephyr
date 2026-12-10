@@ -330,3 +330,13 @@ in gauntlet WebP rows). Fixed: block-averaged sizing identical to
 header_read. WebP85 base512 then measures SNR 0.29 dB -- VP8 intra
 prediction + 4:2:0 kills phasor (and grey logspec 0.831 in gauntlet):
 WebP lossy is a hostile transport tier for Zephyr; avoid.
+
+### YCbCr-native experiments (measured FAILED, three generations)
+Row23 `--gate 256` (2x2 chroma): isolation q95sub0 +2.97 / q95sub2 -2.92 /
+q82sub0 +2.13 -> subsampling is the killer, quantization minor; libjpeg
+fancy downsampling leaks across 2x2 borders and chroma DCT AC terms quantize
+away. Row24 `--gate 512` (8x8 DC-only chroma): PNG -2.15 (phasor vector mush),
+JPEG420 -0.81 corr0.354, GL diverges. Combined with RGB blockchroma (row16-ish
+history): three geometries, same verdict. **Transport law v2: waveform phasor
+survives only lossless or JPEG 4:4:4 q95; under any subsampling the honest
+tier is grey-magnitude + GL spectral recovery (logspec flat ~0.165).**

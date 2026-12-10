@@ -509,7 +509,8 @@ static void header_write(uint16_t *rgb, int w, int nch, float maxv, const Zephyr
         for (int yy = 0; yy < ZY_HEADER_H; ++yy)
             for (int xx = 0; xx < 16; ++xx) {
                 uint16_t *px = rgb + ((size_t)yy * w + 30 * 16 + xx) * (size_t)nch;
-                uint16_t mv = (p->gate_mode & 128) ? (uint16_t)(255.0f * sc + 0.5f) : 0;
+                int miscv = ((p->gate_mode & 128) ? 128 : 0) | ((p->gate_mode & 256) ? 64 : 0) | ((p->gate_mode & 512) ? 32 : 0);
+                uint16_t mv = (uint16_t)(miscv * sc + 0.5f);
                 px[0] = px[1] = px[2] = mv;
             }
 }
@@ -534,7 +535,7 @@ static int header_read(const uint16_t *rgb, int w, int nch, float maxv, ZephyrPa
         for (int yy = 0; yy < ZY_HEADER_H; ++yy)
             for (int xx = 0; xx < 16; ++xx)
                 sum += (float)rgb[((size_t)yy * w + 30 * 16 + xx) * (size_t)nch];
-        misc31 = (sum / (ZY_HEADER_H * 16) / sc > 127.0f) ? 1 : 0;
+        misc31 = (int)(sum / (ZY_HEADER_H * 16) / sc + 0.5f); /* bit7=bc128 bit6=yc256 bit5=blk8-512 */
     }
     int nb2 = (vals[2] == 3) ? 11 : 10;
     for (int blk = 3; blk < nb2; ++blk) {
@@ -556,7 +557,7 @@ static int header_read(const uint16_t *rgb, int w, int nch, float maxv, ZephyrPa
         p->pred = (f2 & 2) ? 1 : 0;
         p->alpha_mode = (f2 & 4) ? 1 : 0;
         p->channels = (f2 & 8) ? 4 : 3;
-        p->gate_mode = ((f2 & 16) ? 1 : 0) | ((f2 & 32) ? 2 : 0) | ((f2 & 64) ? 4 : 0) | ((f2 & 128) ? 8 : 0) | ((vals[9] & 2) ? 16 : 0) | ((vals[9] & 8) ? 32 : 0) | ((vals[9] & 4) ? 64 : 0) | (misc31 ? 128 : 0);
+        p->gate_mode = ((f2 & 16) ? 1 : 0) | ((f2 & 32) ? 2 : 0) | ((f2 & 64) ? 4 : 0) | ((f2 & 128) ? 8 : 0) | ((vals[9] & 2) ? 16 : 0) | ((vals[9] & 8) ? 32 : 0) | ((vals[9] & 4) ? 64 : 0) | ((misc31 & 128) ? 128 : 0) | ((misc31 & 64) ? 256 : 0) | ((misc31 & 32) ? 512 : 0);
     }
     return 1;
 }
@@ -739,7 +740,25 @@ static int encode_core(const ZephyrParams *p_in, const float *samples, size_t n,
                         : clampf((db + ZY_DB_RANGE) / ZY_DB_RANGE, 0.0f, 1.0f);
                     float rn = (p.gate_mode & 1) ? sqrtf(dbn) : dbn; /* gamma-balanced R: codec visual balance */
                     float gg = (p.gate_mode & 2) ? clampf((db + 100.0f) / 40.0f, 0.0f, 1.0f) : 1.0f;
-                    if ((p.gate_mode & 128) && !(p.gate_mode & 32) && !(p.gate_mode & 64)) {
+                    if ((p.gate_mode & 256) && !(p.gate_mode & 32) && !(p.gate_mode & 64) && !(p.gate_mode & 128)) {
+                        /* YCbCr-native: Y=guard-banded mag, Cb/Cr = phasor * AMP;
+                           RGB = inverse JFIF. Cb/Cr made 2x2-constant below so
+                           4:2:0 averaging is identity (research: flat chroma
+                           subsamples lossless); Y carries per-pixel detail. */
+                        float ycamp = (p.gate_mode & 512) ? (70.0f / 255.0f) : (50.0f / 255.0f);
+                        float ylo = (p.gate_mode & 512) ? 0.24f : 0.19f;
+                        float yspan = (p.gate_mode & 512) ? 0.52f : 0.62f;
+                        float y01 = ylo + yspan * rn;
+                        float cb01 = 0.50196f + gg * s * ycamp;
+                        float cr01 = 0.50196f + gg * co * ycamp;
+                        float r01 = y01 + 1.402f * (cr01 - 0.50196f);
+                        float g01 = y01 - 0.344136f * (cb01 - 0.50196f) - 0.714136f * (cr01 - 0.50196f);
+                        float b01 = y01 + 1.772f * (cb01 - 0.50196f);
+                        px[0] = (uint16_t)(clampf(r01, 0.0f, 1.0f) * maxv + 0.5f);
+                        px[1] = (uint16_t)(clampf(g01, 0.0f, 1.0f) * maxv + 0.5f);
+                        px[2] = (uint16_t)(clampf(b01, 0.0f, 1.0f) * maxv + 0.5f);
+                        if (nch == 4) px[3] = (uint16_t)maxv;
+                    } else if ((p.gate_mode & 128) && !(p.gate_mode & 32) && !(p.gate_mode & 64)) {
                         /* blockchroma: px=[sin, mag, cos]; mag rides G (0.587 luma
                            weight), phasor planes made 2x2-block-constant below so
                            4:2:0 chroma averaging is lossless. Beat subsampling. */
@@ -800,6 +819,48 @@ static int encode_core(const ZephyrParams *p_in, const float *samples, size_t n,
                         q[0] = m0; q[2] = m2;
                     }
             }
+    }
+
+    {
+        int ycstep = (p.gate_mode & 512) ? 8 : ((p.gate_mode & 256) ? 2 : 0);
+        if (ycstep && !p.legacy) {
+            /* chroma constant per ycstep block (Y untouched): fancy-downsample
+               leakage confined to borders, chroma DCT = DC-only at step 8 */
+            float amp8 = (70.0f / 255.0f);
+            for (int yy = ZY_HEADER_H; yy + ycstep - 1 < p.res - ZY_HEADER_H; yy += ycstep)
+                for (int xx = ZY_SIDE_W; xx + ycstep - 1 < p.res - ZY_SIDE_W; xx += ycstep) {
+                    float cb = 0.0f, cr = 0.0f, ys[64];
+                    int k = 0;
+                    for (int dy = 0; dy < ycstep; ++dy)
+                        for (int dx = 0; dx < ycstep; ++dx) {
+                            const uint16_t *q = rgb_out + ((size_t)(yy + dy) * p.res + xx + dx) * nch;
+                            float r = (float)q[0] / maxv, g = (float)q[1] / maxv, b = (float)q[2] / maxv;
+                            cb += -0.168736f * r - 0.331264f * g + 0.5f * b + 0.50196f;
+                            cr += 0.5f * r - 0.418688f * g - 0.081312f * b + 0.50196f;
+                            ys[k++] = 0.299f * r + 0.587f * g + 0.114f * b;
+                        }
+                    float n = (float)(ycstep * ycstep);
+                    cb /= n; cr /= n;
+                    if (ycstep == 8) {
+                        float dvb = cb - 0.50196f, dvr = cr - 0.50196f;
+                        float L = sqrtf(dvb * dvb + dvr * dvr);
+                        if (L > 1e-5f) {
+                            float gain = amp8 / L; if (gain > 3.0f) gain = 3.0f;
+                            cb = 0.50196f + dvb * gain; cr = 0.50196f + dvr * gain;
+                        }
+                    }
+                    cb = clampf(cb, 0.0f, 1.0f); cr = clampf(cr, 0.0f, 1.0f);
+                    k = 0;
+                    for (int dy = 0; dy < ycstep; ++dy)
+                        for (int dx = 0; dx < ycstep; ++dx) {
+                            uint16_t *q = rgb_out + ((size_t)(yy + dy) * p.res + xx + dx) * nch;
+                            float yv = ys[k++];
+                            q[0] = (uint16_t)(clampf(yv + 1.402f * (cr - 0.50196f), 0.0f, 1.0f) * maxv + 0.5f);
+                            q[1] = (uint16_t)(clampf(yv - 0.344136f * (cb - 0.50196f) - 0.714136f * (cr - 0.50196f), 0.0f, 1.0f) * maxv + 0.5f);
+                            q[2] = (uint16_t)(clampf(yv + 1.772f * (cb - 0.50196f), 0.0f, 1.0f) * maxv + 0.5f);
+                        }
+                }
+        }
     }
 
     /* chroma bar */
@@ -1059,6 +1120,22 @@ static int decode_core(const ZephyrParams *p_in, const uint16_t *rgb, float *sam
                 }
         } else {
             if (p.gate_mode & 128) { float *tm = imgp[0]; imgp[0] = imgp[1]; imgp[1] = tm; }
+            if (p.gate_mode & (256 | 512)) {
+                /* RGB -> (mag, sin-enc, cos-enc): forward JFIF, unguard Y, scale chroma */
+                const float AMP = (p.gate_mode & 512) ? (70.0f / 255.0f) : (50.0f / 255.0f);
+                const float YLO = (p.gate_mode & 512) ? 0.24f : 0.19f;
+                const float YSPAN = (p.gate_mode & 512) ? 0.52f : 0.62f;
+                size_t fn = (size_t)bh * (size_t)feat_w;
+                for (size_t ii = 0; ii < fn; ++ii) {
+                    float r = imgp[0][ii], g = imgp[1][ii], b = imgp[2][ii];
+                    float yv = 0.299f * r + 0.587f * g + 0.114f * b;
+                    float cb = -0.168736f * r - 0.331264f * g + 0.5f * b + 0.50196f;
+                    float cr = 0.5f * r - 0.418688f * g - 0.081312f * b + 0.50196f;
+                    imgp[0][ii] = clampf((yv - YLO) / YSPAN, 0.0f, 1.0f);
+                    imgp[1][ii] = clampf(0.5f + 0.5f * ((cb - 0.50196f) / AMP), 0.0f, 1.0f);
+                    imgp[2][ii] = clampf(0.5f + 0.5f * ((cr - 0.50196f) / AMP), 0.0f, 1.0f);
+                }
+            }
             /* v2 inverse of the complex-domain resize: build (mag, mag*sin, mag*cos)
                planes at image res, resize linearly, derive mag + phase. */
             for (int r = 0; r < bh; ++r)
