@@ -973,7 +973,23 @@ static int do_quat_vision(const char *in_png, const char *out_png)
     }
     uint16_t *out = (uint16_t *)malloc(sizeof(uint16_t) * N * 3);
     if (!out) { fprintf(stderr, "oom\n"); return 1; }
-    for (size_t i = 0; i < N; ++i) {
+    /* v3: log-frequency row warp (render-only). Linear rows waste ~35% of
+       height on empty HF; log rows give pitch-invariant harmonic patterns
+       (overtone spacing constant under transposition, CQT literature). */
+    int *rowmap = (int *)malloc(sizeof(int) * (size_t)H);
+    if (!rowmap) { fprintf(stderr, "oom\n"); return 1; }
+    for (int oy = 0; oy < H; ++oy) {
+        double frac = H > 1 ? 1.0 - (double)oy / (double)(H - 1) : 0.0;
+        double freq = 25.0 * pow(960.0, frac);
+        int bin = (int)(freq / 24000.0 * (double)(H - 1) + 0.5);
+        if (bin < 0) bin = 0;
+        if (bin > H - 1) bin = H - 1;
+        rowmap[oy] = H - 1 - bin;
+    }
+    for (int oy = 0; oy < H; ++oy) {
+      int sy = rowmap[oy];
+      for (int ox = 0; ox < W; ++ox) {
+        size_t i = (size_t)sy * (size_t)W + (size_t)ox;
         float iid = iidw[i] / (magLR[i] + 1e-12f);
         if (iid > 1.0f) iid = 1.0f; if (iid < -1.0f) iid = -1.0f;
         float coh = sqrtf(pv[i] * pv[i] + qv[i] * qv[i]) / (wv[i] + 1e-12f);
@@ -995,8 +1011,11 @@ static int do_quat_vision(const char *in_png, const char *out_png)
             default: rr = val; gg = pp; bb = qq; break;
             }
         }
-        out[i * 3 + 0] = (uint16_t)(rr * 255.0f); out[i * 3 + 1] = (uint16_t)(gg * 255.0f); out[i * 3 + 2] = (uint16_t)(bb * 255.0f);
+        size_t oi = ((size_t)oy * (size_t)W + (size_t)ox) * 3;
+        out[oi + 0] = (uint16_t)(rr * 255.0f); out[oi + 1] = (uint16_t)(gg * 255.0f); out[oi + 2] = (uint16_t)(bb * 255.0f);
+      }
     }
+    free(rowmap);
     free(magLR); free(iidw); free(pv); free(qv); free(wv);
     int rc = zephyr_png_write_gen(out_png, out, W, H, 3, 8);
     free(out);
