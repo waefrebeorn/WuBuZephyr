@@ -204,7 +204,7 @@ iterations), `--dur 8` (8 s tiles). Full variety catalog:
 `docs/CATALOG.md`. Research: `docs/RESEARCH.md`, `docs/RESEARCH_100.md`,
 transport/cram laws: `docs/IMAGE_COMPRESSION.md`.
 
-## Current state (measured, catalog rows 25-42)
+## Current state (measured, catalog rows 25-57)
 
 Every v2 tile now carries **vision furniture** in decoder-free zones
 (zero measured damage: test SNRs and legacy bytes identical):
@@ -220,7 +220,9 @@ composite is the map, tiles are the data):
   durations, fractal-mini whole-canvas embedded in the smallest leaf.
 - **`--hilbert`**: pow2 grid in Hilbert-curve order — measured best
   locality on real music (corr 0.304 vs row-major 0.066), path-continuous.
-- **`--mixed-res`**: per-leaf 512/1024 matched to leaf display size.
+- **`--mixed-res`**: per-leaf 256/512/1024 matched to leaf display size
+  (compact 8px-header layout makes res256 tiles decodable; res128 is a
+  documented ~0 dB thumbnail limit, not an audio tier).
 - **`--octave`**: hi-res 1024 companion file per tile (+5.7…+7.5 dB).
 
 Flagship artifact (full 187 s song): Hilbert 3168×1960 `--gate 1068`,
