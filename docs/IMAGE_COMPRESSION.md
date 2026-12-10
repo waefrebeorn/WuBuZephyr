@@ -275,10 +275,13 @@ round(f*(len-1)/(frames-1)). Effective hop = samples/frames.
 - **Cram factor:** CF = hop_eff / (N_F/4). CF<=1 quality tier;
   1<CF<=2 acceptable (~50-75% overlap); CF>2 under-overlapped — phase
   incoherence grows (chirp/fast-transient failures measured).
-  Zephyr anchors: res512 dur4: frames 480, hop 400, CF 0.78 (quality).
-  res512 dur8: hop 800, CF 1.56 (tile0 above: 9.80 dB, works).
-  res1024 dur4: frames 992, hop 194, CF 0.38 (deep quality).
-  res1024 dur8: hop 387, CF 0.76. res1024 dur21: CF ~2 (hop ceiling).
+  Zephyr MEASURED sweep (song, gate0, nogl): res512 dur1 9.95 / dur2 11.32 /
+  dur4 12.24 (peak, hop 400, CF 0.78) / dur8 10.02 / dur12 7.81 / dur16 4.42.
+  res1024 dur1 13.86 / dur2 15.02 / dur4 16.74 / dur8 16.83 (peak, CF 0.76) /
+  dur12 15.91 / dur16 12.39. Sweet hop 94-400 spc; res buys beyond CF
+  (750spc: 1024=12.39 vs 512=10.02). Full-song cascade poster (188 s, 11
+  leaves, cram bend maxd17): tile0 dur17 SNR 3.17 corr0.7724 -- golden decay
+  needs slack: at capacity the allocator goes uniform (17x11).
 - **Samples-per-column budget:** TF cells = frames x bins <= ~5e5 keeps
   encode/decode interactive on 1 effective core. Cramming beyond trades
   cells for seconds: duration = cells * hop / sr — you cannot beat
