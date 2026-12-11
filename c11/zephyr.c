@@ -864,6 +864,28 @@ static const float ZY_INFERNO[17][3] = {
     {0.9765f, 0.7882f, 0.1961f}, {0.9490f, 0.9098f, 0.3961f},
     {0.9882f, 1.0000f, 0.6431f},
 };
+/* row151: turbo ramp (Google polynomial coefficients via d3-scale-chromatic
+   source, fetched online) sampled to 17 anchors. */
+static const float ZY_TURBO[17][3] = {
+    {0.1357f, 0.0914f, 0.1067f},
+    {0.2874f, 0.2434f, 0.6842f},
+    {0.2691f, 0.4134f, 0.9338f},
+    {0.1978f, 0.5836f, 0.9704f},
+    {0.1487f, 0.7382f, 0.8827f},
+    {0.1614f, 0.8643f, 0.7363f},
+    {0.2475f, 0.9513f, 0.5765f},
+    {0.3965f, 0.9921f, 0.4318f},
+    {0.5825f, 0.9830f, 0.3162f},
+    {0.7712f, 0.9239f, 0.2334f},
+    {0.9266f, 0.8189f, 0.1787f},
+    {1.0000f, 0.6765f, 0.1430f},
+    {1.0000f, 0.5099f, 0.1153f},
+    {0.9411f, 0.3373f, 0.0858f},
+    {0.7953f, 0.1824f, 0.0495f},
+    {0.6393f, 0.0743f, 0.0085f},
+    {0.5649f, 0.0484f, 0.0000f},
+};
+static void turbo_rgb(float x, float *r, float *g, float *b) { zy_ramp17_rgb(ZY_TURBO, x, r, g, b); }
 static void magma_rgb(float x, float *r, float *g, float *b) { zy_ramp17_rgb(ZY_MAGMA, x, r, g, b); }
 static void inferno_rgb(float x, float *r, float *g, float *b) { zy_ramp17_rgb(ZY_INFERNO, x, r, g, b); }
 static float cividis_invert(float r, float g, float b)
@@ -959,7 +981,7 @@ static void header_write(uint16_t *rgb, int w, int nch, float maxv, const Zephyr
         for (int yy = 0; yy < ZY_HEADER_H; ++yy)
             for (int xx = 0; xx < hbw; ++xx) {
                 uint16_t *px = rgb + ((size_t)yy * w + m2blk + xx) * (size_t)nch;
-                int miscv2 = ((p->gate_mode & 16384) ? 1 : 0) | ((p->gate_mode & 32768) ? 2 : 0) | ((p->gate_mode & 65536) ? 4 : 0);
+                int miscv2 = ((p->gate_mode & 16384) ? 1 : 0) | ((p->gate_mode & 32768) ? 2 : 0) | ((p->gate_mode & 65536) ? 4 : 0) | ((p->gate_mode & 131072) ? 8 : 0);
                 uint16_t mv2 = (uint16_t)(miscv2 * sc + 0.5f);
                 px[0] = px[1] = px[2] = mv2;
             }
@@ -1016,7 +1038,7 @@ static int header_read(const uint16_t *rgb, int w, int nch, float maxv, ZephyrPa
         p->pred = (f2 & 2) ? 1 : 0;
         p->alpha_mode = (f2 & 4) ? 1 : 0;
         p->channels = (f2 & 8) ? 4 : 3;
-        p->gate_mode = ((f2 & 16) ? 1 : 0) | ((f2 & 32) ? 2 : 0) | ((f2 & 64) ? 4 : 0) | ((f2 & 128) ? 8 : 0) | ((vals[9] & 2) ? 16 : 0) | ((vals[9] & 8) ? 32 : 0) | ((vals[9] & 4) ? 64 : 0) | ((misc31 & 128) ? 128 : 0) | ((misc31 & 64) ? 256 : 0) | ((misc31 & 32) ? 512 : 0) | ((misc31 & 4) ? 1024 : 0) | ((misc31 & 16) ? 2048 : 0) | ((misc31 & 2) ? 4096 : 0) | ((misc31 & 8) ? 8192 : 0) | ((misc32 & 1) ? 16384 : 0) | ((misc32 & 2) ? 32768 : 0) | ((misc32 & 4) ? 65536 : 0);
+        p->gate_mode = ((f2 & 16) ? 1 : 0) | ((f2 & 32) ? 2 : 0) | ((f2 & 64) ? 4 : 0) | ((f2 & 128) ? 8 : 0) | ((vals[9] & 2) ? 16 : 0) | ((vals[9] & 8) ? 32 : 0) | ((vals[9] & 4) ? 64 : 0) | ((misc31 & 128) ? 128 : 0) | ((misc31 & 64) ? 256 : 0) | ((misc31 & 32) ? 512 : 0) | ((misc31 & 4) ? 1024 : 0) | ((misc31 & 16) ? 2048 : 0) | ((misc31 & 2) ? 4096 : 0) | ((misc31 & 8) ? 8192 : 0) | ((misc32 & 1) ? 16384 : 0) | ((misc32 & 2) ? 32768 : 0) | ((misc32 & 4) ? 65536 : 0) | ((misc32 & 8) ? 131072 : 0);
     }
     return 1;
 }
@@ -1062,7 +1084,7 @@ static int encode_core(const ZephyrParams *p_in, const float *samples, size_t n,
     ZephyrParams p = *p_in;
     if (p.legacy) { p.depth = 8; p.channels = 3; p.pred = 0; p.alpha_mode = 0; p.gate_mode = 0; }
     if (p.depth != 16) p.depth = 8;
-    if ((p.gate_mode & (32 | 2048 | 8192 | 16384 | 32768 | 65536)) && p.channels < 4) p.channels = 4; /* row150: ramp implies thermal RGBA BEFORE nch is derived (was: bit32 added at line ~1105 but nch already 3 -> --gate 16384 silently encoded phasor pack pixel-identical to plasma) */
+    if ((p.gate_mode & (32 | 2048 | 8192 | 16384 | 32768 | 65536 | 131072)) && p.channels < 4) p.channels = 4; /* row150: ramp implies thermal RGBA BEFORE nch is derived (was: bit32 added at line ~1105 but nch already 3 -> --gate 16384 silently encoded phasor pack pixel-identical to plasma) */
     /* row126: FFT must be power-of-two >= 256 (header stores n_fft/256;
        radix-2 table needs pow2). Silent rc=-1 measured for --fft 768 --
        fail loud instead. */
@@ -1123,6 +1145,7 @@ static int encode_core(const ZephyrParams *p_in, const float *samples, size_t n,
     if (p.gate_mode & 16384) p.gate_mode |= 32; /* viridis implies thermal RGBA */
     if (p.gate_mode & 32768) p.gate_mode |= 32; /* magma implies thermal RGBA */
     if (p.gate_mode & 65536) p.gate_mode |= 32; /* inferno implies thermal RGBA */
+    if (p.gate_mode & 131072) p.gate_mode |= 32; /* turbo implies thermal RGBA */
     float basin_win = (p.gate_mode & 1024) ? 50.0f : 100.0f;
     for (int k = 0; k < nb; ++k) {
         int y0, y1, b0, b1;
@@ -1283,6 +1306,7 @@ static int encode_core(const ZephyrParams *p_in, const float *samples, size_t n,
                         /* thermal identity: RGB = plasma(dbn) or cividis(dbn), A = phase angle */
                         float tr, tg, tb;
                         if (p.gate_mode & 8192) plasma_oklab_rgb(dbn, &tr, &tg, &tb);
+                        else if (p.gate_mode & 131072) turbo_rgb(dbn, &tr, &tg, &tb);
                         else if (p.gate_mode & 16384) viridis_rgb(dbn, &tr, &tg, &tb);
                         else if (p.gate_mode & 32768) magma_rgb(dbn, &tr, &tg, &tb);
                         else if (p.gate_mode & 65536) inferno_rgb(dbn, &tr, &tg, &tb);
@@ -1883,6 +1907,8 @@ static int decode_core(const ZephyrParams *p_in, const uint16_t *rgb, float *sam
                             ? zy_ramp_invert(magma_rgb, imgp[0][ii], imgp[1][ii], imgp[2][ii])
                             : (p.gate_mode & 65536)
                             ? zy_ramp_invert(inferno_rgb, imgp[0][ii], imgp[1][ii], imgp[2][ii])
+                            : (p.gate_mode & 131072)
+                            ? zy_ramp_invert(turbo_rgb, imgp[0][ii], imgp[1][ii], imgp[2][ii])
                             : (p.gate_mode & 16384)
                             ? viridis_invert(imgp[0][ii], imgp[1][ii], imgp[2][ii])
                             : (p.gate_mode & 2048)
