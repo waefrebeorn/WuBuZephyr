@@ -175,3 +175,31 @@ Scale rules learned:
 - H (~30%): + platform downscale (rect scaling) and print/photo
   res384 (finder rectification). Each tier trades fidelity for
   survival width, like QR L/M/Q/H damage tolerance.
+
+
+## Update (rows94-104): erasure ladder + finder ladder
+
+Exact-tile erasure recovery (poster-level, `--parity K`):
+- P0 = XOR parity (RAID-5 +1 tile); P_j = GF(256) Vandermonde (poly
+  0x11d, generator 2) — any m<=K lost tiles recover byte-identical from
+  any m surviving parity files; missing parity files degrade gracefully;
+  legacy K=1 posters repair through the GF reader.
+- gaad-decode auto-repairs before decoding; rc1 refusal (never partial
+  garbage) when bad tiles exceed usable parities.
+
+Finder recovery ladder (rectify, print tier):
+- 4 corners -> 3 (parallelogram + re-detection snap) -> 2 adjacent or
+  2 DIAGONAL (label-free hypotheses scored by snaps) -> pair cascade
+  (choose survivor pair by template-predicted mid agreement when
+  quadrant picks are impostors) -> hull-quad rescue (strong rotations).
+- Mid-edge finders + LSQ homography refit whenever present; impostor
+  guard: tightened opp/asp validation + mid-agreement eviction.
+- Orientation: warmth-strip greenness cue post-warp (inverted photos
+  auto-flip); aspect-axis rotation norm (dy criterion fails landscape
+  posters past atan(H/W) rotation).
+- Threshold retry (Otsu, then p5/p90) only on isolation failure.
+
+Transport frontier (flagship v4, GL32 composite logspec):
+- JPEG q82 full 1.24MB 0.227 | JXL d2.5 662KB 0.228 | AVIF q50 369KB
+  0.228 | half-res JPEG 368KB 0.251 | Telegram 1280px q55 135KB 0.266 |
+  3-gen JPEG chain 0.253 (generation loss saturates after gen1).
