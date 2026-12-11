@@ -1618,7 +1618,8 @@ retry_scan:;
     double mx = 0, my = 0;
     for (int i = 0; i < ntop; ++i) { mx += cls[i].x; my += cls[i].y; }
     mx /= ntop; my /= ntop;
-    double bestd[4] = {-1,-1,-1,-1}; double fp[4][2] = {{0,0},{0,0},{0,0},{0,0}}; int have = 0;
+    double bestd[4] = {-1,-1,-1,-1}; double fp[4][2] = {{0,0},{0,0},{0,0},{0,0}};
+        int fp_locked[4] = {0, 0, 0, 0}; /* template-verified corners (row114): later snap stages must not move them */ int have = 0;
     double bests[4] = {0,0,0,0}; /* per-quadrant cluster strength (n*exp) of current pick */
     for (int i = 0; i < ntop; ++i) {
         if (cls[i].n < 3) continue;
@@ -1893,6 +1894,72 @@ hull_done:;
         fp[miss][0] = fp[a1][0] + fp[a2][0] - fp[opp][0];
         fp[miss][1] = fp[a1][1] + fp[a2][1] - fp[opp][1];
         fprintf(stderr, "rectify: quadrant %d missing, parallelogram completion (%.0f,%.0f)\n", miss, fp[miss][0], fp[miss][1]);
+        {   /* template-correlation refine (row114): completion can be
+               ~200px off under perspective and the profile snap then jumps
+               to content impostors (row113 hard sim). Search a window for
+               the best normalised-correlation 7x7 finder template (module
+               size + rotation from the intact opposite edge); a glare
+               remnant still correlates. Lock the corner against later
+               snap stages when accepted. */
+            int up = M / 10; if (up < 2) up = 2;
+            double th = (miss < 2) ? atan2(fp[3][1] - fp[2][1], fp[3][0] - fp[2][0])
+                                   : atan2(fp[1][1] - fp[0][1], fp[1][0] - fp[0][0]);
+            double sc = 1.0; int nsc = 0;
+            const int ee[4][2] = {{0,1},{2,3},{0,2},{1,3}};
+            static const int e01 = 0;
+            (void)e01;
+            for (int ei = 0; ei < 4; ++ei) {
+                int a3 = ee[ei][0], b3 = ee[ei][1];
+                if (a3 == miss || b3 == miss) continue;
+                double pl = hypot(fp[b3][0] - fp[a3][0], fp[b3][1] - fp[a3][1]);
+                double ql = hypot(pc[b3][0] - pc[a3][0], pc[b3][1] - pc[a3][1]);
+                if (ql > 1) { sc += pl / ql; nsc++; }
+            }
+            if (nsc) sc /= nsc; else sc = 1.0;
+            double um = up * sc;
+            double cs = cos(th), sn = sin(th);
+            double cx0 = fp[miss][0], cy0 = fp[miss][1];
+            double win = 8 * um + 120;
+            double bestc = -2, bx = cx0, by = cy0;
+            for (double pass = 0; pass < 2; ++pass) {
+                double step = pass == 0 ? 3.0 : 1.0;
+                double wx = pass == 0 ? cx0 : bx, wy = pass == 0 ? cy0 : by;
+                double ww = pass == 0 ? win : 6.0;
+                for (double oy = -ww; oy <= ww; oy += step) {
+                    for (double ox = -ww; ox <= ww; ox += step) {
+                        double ccx = wx + ox, ccy = wy + oy;
+                        double smp[49]; int ok = 1;
+                        for (int mi2 = 0; mi2 < 49 && ok; ++mi2) {
+                            int ix = mi2 % 7, iy = mi2 / 7;
+                            double dxp = (ix - 3) * um, dyp = (iy - 3) * um;
+                            int X = (int)(ccx + dxp * cs - dyp * sn + 0.5);
+                            int Y = (int)(ccy + dxp * sn + dyp * cs + 0.5);
+                            if (X < 0 || X >= pw || Y < 0 || Y >= ph) { ok = 0; break; }
+                            smp[mi2] = lum[(size_t)Y * pw + X];
+                        }
+                        if (!ok) continue;
+                        double ms = 0; for (int k2 = 0; k2 < 49; ++k2) ms += smp[k2];
+                        ms /= 49;
+                        double num = 0, d1 = 0, d2 = 0;
+                        for (int mi2 = 0; mi2 < 49; ++mi2) {
+                            int ix = mi2 % 7, iy = mi2 / 7;
+                            int dark = (ix == 0 || ix == 6 || iy == 0 || iy == 6) || (ix >= 2 && ix <= 4 && iy >= 2 && iy <= 4);
+                            double tv = dark ? -1.0 : 1.0;
+                            double dv = smp[mi2] - ms;
+                            num += tv * dv; d1 += dv * dv; d2 += 1.0;
+                        }
+                        if (d1 > 1e-9) {
+                            double cr = num / sqrt(d1 * d2);
+                            if (cr > bestc) { bestc = cr; bx = ccx; by = ccy; }
+                        }
+                    }
+                }
+            }
+            if (bestc >= 0.55 && (fabs(bx - cx0) < win - 6 || fabs(by - cy0) < win - 6)) {
+                fprintf(stderr, "rectify: template refine corner %d (%.0f,%.0f) -> (%.0f,%.0f) corr %.2f\n", miss, cx0, cy0, bx, by, bestc);
+                fp[miss][0] = bx; fp[miss][1] = by; fp_locked[miss] = 1;
+            }
+        }
         miss_list[nmiss++] = miss;
     } else if (have == 2) {
         /* Two finders destroyed. Quadrant LABELS are unreliable here (the
@@ -1996,7 +2063,7 @@ hull_done:;
         /* local re-detection snap (window 450; the 2-corner path already
            snapped at 700 during hypothesis scoring, this re-snaps tight) */
         double sx, sy;
-        if (zy_redetect(lum, pw, ph, fp[miss][0], fp[miss][1], 450, &sx, &sy)) {
+        if (!fp_locked[miss] && zy_redetect(lum, pw, ph, fp[miss][0], fp[miss][1], 450, &sx, &sy)) {
             fprintf(stderr, "rectify: re-detected missing finder %d at (%.0f,%.0f)\n", miss, sx, sy);
             fp[miss][0] = sx; fp[miss][1] = sy;
         }
@@ -2052,6 +2119,7 @@ hull_done:;
             double P[4][2];
             for (int k = 0; k < 4; ++k) { int src = cyc[(k + bestrot) % 4]; P[cyc[k]][0] = fp[src][0]; P[cyc[k]][1] = fp[src][1]; }
             memcpy(fp, P, sizeof P);
+            { int lk[4]; for (int k = 0; k < 4; ++k) lk[cyc[k]] = fp_locked[cyc[(k + bestrot) % 4]]; memcpy(fp_locked, lk, sizeof lk); }
             fprintf(stderr, "rectify: label rotation normalized (rot %d, aspect %.3f vs poster %.3f, dy %.0f)\n", bestrot, rot_score[bestrot], pc_ratio, bestdy);
         }
     }
@@ -2064,7 +2132,7 @@ hull_done:;
            themselves (dist ~0, no-op). */
         for (int q4 = 0; q4 < 4; ++q4) {
             double sx4, sy4;
-            if (zy_redetect(lum, pw, ph, fp[q4][0], fp[q4][1], 700, &sx4, &sy4)) {
+            if (!fp_locked[q4] && zy_redetect(lum, pw, ph, fp[q4][0], fp[q4][1], 700, &sx4, &sy4)) {
                 double dd = hypot(sx4 - fp[q4][0], sy4 - fp[q4][1]);
                 if (dd > 80) {
                     fprintf(stderr, "rectify: corner %d snap-verify (%.0f,%.0f) -> (%.0f,%.0f) dist %.0f\n",
