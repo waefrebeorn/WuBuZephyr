@@ -753,6 +753,82 @@ static int do_refstrip(const char *out_png, ZephyrParams *p)
     return 0;
 }
 
+/* ---- GF(256) arithmetic (poly 0x11d, generator 2; the QR/RS standard) ---- */
+static unsigned char zy_gf_exp[512], zy_gf_log[256];
+static int zy_gf_ready = 0;
+static void zy_gf_init(void)
+{
+    if (zy_gf_ready) return;
+    unsigned x = 1;
+    for (int i = 0; i < 255; ++i) {
+        zy_gf_exp[i] = (unsigned char)x; zy_gf_log[x] = (unsigned char)i;
+        x <<= 1; if (x & 0x100u) x ^= 0x11du;
+    }
+    for (int i = 255; i < 512; ++i) zy_gf_exp[i] = zy_gf_exp[i - 255];
+    zy_gf_ready = 1;
+}
+static unsigned char zy_gf_mul(unsigned char a, unsigned char b)
+{
+    if (!a || !b) return 0;
+    zy_gf_init();
+    return zy_gf_exp[zy_gf_log[a] + zy_gf_log[b]];
+}
+static unsigned char zy_gf_div(unsigned char a, unsigned char b)
+{
+    if (!a) return 0;
+    zy_gf_init();
+    return zy_gf_exp[zy_gf_log[a] - zy_gf_log[b] + 255];
+}
+static unsigned char zy_gf_pow(unsigned char a, int e)
+{
+    if (e == 0) return 1;
+    if (!a) return 0;
+    zy_gf_init();
+    return zy_gf_exp[(zy_gf_log[a] * e) % 255];
+}
+/* parity coefficient: row j (beta_j = 2^j), tile i -> beta_j^i. j=0 is the
+   plain XOR row (row94 compatibility); distinct betas make every square
+   submatrix nonsingular (Vandermonde/MDS) */
+static unsigned char zy_gf_coeff(int j, int i)
+{
+    zy_gf_init();
+    return zy_gf_pow(zy_gf_exp[j % 255], i);
+}
+static uint16_t zy_gf_mul16(uint16_t v, unsigned char c)
+{
+    if (c == 1) return v;
+    if (!c) return 0;
+    unsigned char lo = zy_gf_mul((unsigned char)(v & 255u), c);
+    unsigned char hi = zy_gf_mul((unsigned char)(v >> 8), c);
+    return (uint16_t)(lo | (uint16_t)(hi << 8));
+}
+/* invert m x m GF matrix A (row-major) into Minv; 0 ok, -1 singular */
+static int zy_gf_invert(int m, const unsigned char *A, unsigned char *Minv)
+{
+    unsigned char aug[64][128];
+    if (m <= 0 || m > 64) return -1;
+    memset(aug, 0, sizeof aug);
+    for (int i = 0; i < m; ++i) {
+        memcpy(aug[i], A + (size_t)i * m, (size_t)m);
+        aug[i][m + i] = 1;
+    }
+    for (int col = 0, row = 0; col < m && row < m; ++col, ++row) {
+        int piv = -1;
+        for (int i = row; i < m; ++i) if (aug[i][col]) { piv = i; break; }
+        if (piv < 0) return -1;
+        if (piv != row) for (int j = 0; j < 2 * m; ++j) { unsigned char tv = aug[row][j]; aug[row][j] = aug[piv][j]; aug[piv][j] = tv; }
+        unsigned char inv = zy_gf_div(1, aug[row][col]);
+        for (int j = 0; j < 2 * m; ++j) aug[row][j] = zy_gf_mul(aug[row][j], inv);
+        for (int i = 0; i < m; ++i) {
+            if (i == row || !aug[i][col]) continue;
+            unsigned char f = aug[i][col];
+            for (int j = 0; j < 2 * m; ++j) aug[i][j] ^= zy_gf_mul(f, aug[row][j]);
+        }
+    }
+    for (int i = 0; i < m; ++i) memcpy(Minv + (size_t)i * m, aug[i] + m, (size_t)m);
+    return 0;
+}
+
 static int do_gaad_shapes_encode(const char *in_wav, const char *out_png, ZephyrParams *p, int poster, int poster_h, int golden_time, int layout_hilbert, int mixed_res, int octave, int ref_margin, int print_margin, int parity)
 {
     float *ch; int nch, sr; size_t frames;
@@ -1016,14 +1092,18 @@ static int do_gaad_shapes_encode(const char *in_wav, const char *out_png, Zephyr
         if (tile_ok) nwrote++;
     }
     if (parity && jf) {
+        int K = parity;
+        if (K > 32) { fprintf(stderr, "gaad-shapes: --parity clamped to 32\n"); K = 32; }
         if (uni_res <= 0) {
             fprintf(stderr, "gaad-shapes: --parity needs uniform tile res (mixed-res poster); skipping\n");
             fprintf(jf, "  ]\n}\n");
         } else {
-            /* XOR parity over exact tile files (RAID-5 +1): any single lost
-               tile reconstructs exactly from parity + survivors. Uniform-res
-               posters only (v1). Verified per file via tile_samples. */
-            uint16_t *acc = NULL; size_t accn = 0; int pok = 1, pw2 = 0, ph2 = 0, pn2 = 0, pd2 = 8;
+            /* GF(256) Vandermonde parities over exact tile files: P_j[k] =
+               XOR_i coeff(j,i) * D_i[k] (bytewise; hi/lo planes for depth16).
+               j=0 is plain XOR (row94). Any K lost tiles reconstruct via
+               GF matrix inversion at repair time. Uniform-res only (v2). */
+            uint16_t **accs = (uint16_t **)calloc((size_t)K, sizeof(uint16_t *));
+            size_t accn = 0; int pok = accs != NULL, pw2 = 0, ph2 = 0, pn2 = 0, pd2 = 8;
             char stem[1024]; snprintf(stem, sizeof stem, "%s", out_png);
             char *dt = strrchr(stem, '.'); if (dt) *dt = 0;
             for (int i = 0; i < nwrote && pok; ++i) {
@@ -1033,23 +1113,37 @@ static int do_gaad_shapes_encode(const char *in_wav, const char *out_png, Zephyr
                 float mv2 = d2 == 16 ? 65535.0f : 255.0f;
                 if (!zephyr_tile_samples(px2, w2, n2, mv2)) pok = 0;
                 size_t nn = (size_t)w2 * (size_t)h2 * (size_t)n2;
-                if (!acc) { acc = (uint16_t *)calloc(nn, sizeof(uint16_t)); accn = nn; pw2 = w2; ph2 = h2; pn2 = n2; pd2 = d2; if (!acc) pok = 0; }
+                if (!accs[0]) {
+                    accn = nn; pw2 = w2; ph2 = h2; pn2 = n2; pd2 = d2;
+                    for (int j = 0; j < K; ++j) { accs[j] = (uint16_t *)calloc(nn, sizeof(uint16_t)); if (!accs[j]) pok = 0; }
+                }
                 if (pok && (nn != accn || w2 != pw2 || n2 != pn2 || d2 != pd2)) pok = 0;
-                if (pok) for (size_t k = 0; k < nn; ++k) acc[k] ^= px2[k];
+                if (pok) for (int j = 0; j < K; ++j) {
+                    unsigned char c = zy_gf_coeff(j, i);
+                    if (c == 1) { for (size_t k = 0; k < nn; ++k) accs[j][k] ^= px2[k]; }
+                    else if (c) { for (size_t k = 0; k < nn; ++k) accs[j][k] ^= zy_gf_mul16(px2[k], c); }
+                }
                 free(px2);
             }
             int wrote_par = 0;
-            if (pok && acc) {
-                char pp[1100]; snprintf(pp, sizeof pp, "%s_parity.png", stem);
-                if (!zephyr_png_write_gen(pp, acc, pw2, ph2, pn2, pd2)) {
-                    const char *bn = strrchr(pp, '/'); bn = bn ? bn + 1 : pp;
-                    fprintf(jf, "  ],\n  \"parity_file\": \"%s\", \"parity_tiles\": %d\n}\n", bn, nwrote);
-                    printf("gaad-shapes parity: XOR of %d tiles -> %s\n", nwrote, pp);
+            if (pok && accs[0]) {
+                const char *bn0 = NULL; char pp0[1100];
+                snprintf(pp0, sizeof pp0, "%s_parity.png", stem);
+                if (!zephyr_png_write_gen(pp0, accs[0], pw2, ph2, pn2, pd2)) {
+                    bn0 = strrchr(pp0, '/'); bn0 = bn0 ? bn0 + 1 : pp0;
                     wrote_par = 1;
+                    for (int j = 1; j < K; ++j) {
+                        char pp[1100]; snprintf(pp, sizeof pp, "%s_parity%d.png", stem, j);
+                        if (zephyr_png_write_gen(pp, accs[j], pw2, ph2, pn2, pd2)) wrote_par = 0;
+                        else printf("gaad-shapes parity%d: -> %s\n", j, pp);
+                    }
+                    fprintf(jf, "  ],\n  \"parity_file\": \"%s\", \"parity_tiles\": %d, \"parity_count\": %d\n}\n", bn0, nwrote, K);
+                    printf("gaad-shapes parity0 (XOR): -> %s\n", pp0);
                 }
             }
             if (!wrote_par) { fprintf(stderr, "gaad-shapes: parity skipped (tile read/verify failed)\n"); fprintf(jf, "  ]\n}\n"); }
-            free(acc);
+            for (int j = 0; j < K; ++j) free(accs[j]);
+            free(accs);
         }
         fclose(jf); jf = NULL;
     }
@@ -1872,10 +1966,12 @@ static int gaad_try_exact(const char *poster_png, const char *cur, size_t olen, 
     *seg_out = seg; *frames_out = frames;
     return 0;
 }
-/* XOR-parity tile repair (RAID-5 +1 over exact tile files): if exactly one
-   tile file is missing/corrupt and the sidecar carries parity_file,
-   reconstruct it: bad = parity XOR (all surviving tiles). Returns 0 when
-   every tile verifies (or repair succeeded), 1 when unrecoverable. */
+/* GF-parity tile repair over exact tile files (rows94-96): scan tile files
+   (exists + tile_samples sane); if nbad (1..K) and enough parity files
+   survive, reconstruct the missing tiles: rhs_j = P_j XOR sum_survivors
+   coeff(j,i)*D_i, solve A x = rhs over GF(256) (A[a][b]=coeff(J[a],M[b])),
+   apply A^-1 per pixel bytewise (hi/lo planes for depth16). K=1 reduces to
+   the row94 XOR repair. Returns 0 when all tiles verify (or repaired). */
 static int gaad_parity_repair(const char *poster_png, int verbose)
 {
     char sidepath[1024]; snprintf(sidepath, sizeof sidepath, "%s.shapes.json", poster_png);
@@ -1894,10 +1990,16 @@ static int gaad_parity_repair(const char *poster_png, int verbose)
     if (pnl == 0 || pnl >= sizeof pname) { free(txt); return 1; }
     memcpy(pname, pk, pnl); pname[pnl] = 0;
     const char *bs = strrchr(pname, '/'); if (bs) memmove(pname, bs + 1, strlen(bs + 1) + 1);
+    int K = 1;
+    const char *ck = strstr(txt, "\"parity_count\": ");
+    if (ck) sscanf(ck + strlen("\"parity_count\": "), "%d", &K);
+    if (K < 1) K = 1; if (K > 32) K = 32;
+    /* parity stem: "<base>_parity.png" -> prefix "<base>" */
+    char pfx[512]; snprintf(pfx, sizeof pfx, "%s", pname);
+    char *pe = strstr(pfx, "_parity"); if (pe) *pe = 0;
     char pdir[1024]; const char *slash = strrchr(poster_png, '/');
     if (slash) { size_t dl = (size_t)(slash - poster_png) + 1; if (dl >= sizeof pdir) { free(txt); return 1; } memcpy(pdir, poster_png, dl); pdir[dl] = 0; }
     else pdir[0] = 0;
-    char ppath[1200]; snprintf(ppath, sizeof ppath, "%s%s", pdir, pname);
     /* scan tile files from sidecar */
     char names[256][512]; int bad[256]; int nt = 0;
     const char *cur = txt;
@@ -1925,38 +2027,82 @@ static int gaad_parity_repair(const char *poster_png, int verbose)
         }
         cur = end + 1;
     }
-    int nbad = 0, badidx = -1;
-    for (int i = 0; i < nt; ++i) if (bad[i]) { nbad++; badidx = i; }
-    if (verbose) fprintf(stderr, "gaad-repair: %d tiles, %d bad\n", nt, nbad);
+    int miss[64]; int m = 0, nbad = 0;
+    for (int i = 0; i < nt; ++i) if (bad[i]) { if (m < 64) miss[m++] = i; nbad++; }
+    if (verbose) fprintf(stderr, "gaad-repair: %d tiles, %d bad, parity_count %d\n", nt, nbad, K);
     if (nbad == 0) { free(txt); return 0; }
-    if (nbad > 1) { if (verbose) fprintf(stderr, "gaad-repair: %d tiles bad — +1 parity recovers exactly one; unrecoverable\n", nbad); free(txt); return 1; }
-    uint16_t *acc = NULL; int aw = 0, ah = 0, an = 0, ad = 8; size_t accn = 0; int ok = 1;
-    if (zephyr_png_read_gen(ppath, &acc, &aw, &ah, &an, &ad)) ok = 0;
-    if (ok) { accn = (size_t)aw * (size_t)ah * (size_t)an; }
+    if (m != nbad || nbad > 64) { if (verbose) fprintf(stderr, "gaad-repair: too many bad tiles\n"); free(txt); return 1; }
+    /* load available parities */
+    uint16_t *par[32]; int avail[32], navail = 0;
+    int aw = 0, ah = 0, an = 0, ad = 8; size_t accn = 0; int dimsok = 1;
+    for (int j = 0; j < K; ++j) {
+        char pn2[512];
+        if (j == 0) snprintf(pn2, sizeof pn2, "%s_parity.png", pfx);
+        else snprintf(pn2, sizeof pn2, "%s_parity%d.png", pfx, j);
+        char pp3[1200]; snprintf(pp3, sizeof pp3, "%s%s", pdir, pn2);
+        uint16_t *px3 = NULL; int w3, h3, n3, d3;
+        if (zephyr_png_read_gen(pp3, &px3, &w3, &h3, &n3, &d3)) { par[j] = NULL; continue; }
+        if (!accn) { aw = w3; ah = h3; an = n3; ad = d3; accn = (size_t)w3 * (size_t)h3 * (size_t)n3; }
+        else if (w3 != aw || h3 != ah || n3 != an || d3 != ad) dimsok = 0;
+        par[j] = px3; avail[navail++] = j;
+    }
+    if (!dimsok || navail < nbad) {
+        if (verbose) fprintf(stderr, "gaad-repair: %d bad tiles but only %d usable parity files (K=%d) — unrecoverable\n", nbad, navail, K);
+        for (int j = 0; j < K; ++j) free(par[j]);
+        free(txt); return 1;
+    }
+    /* rhs[a] = P_{J[a]} XOR sum over survivors coeff(J[a],i) * D_i */
+    uint16_t **rhs = (uint16_t **)calloc((size_t)nbad, sizeof(uint16_t *));
+    int ok = rhs != NULL;
+    for (int a = 0; ok && a < nbad; ++a) {
+        rhs[a] = (uint16_t *)malloc(accn * sizeof(uint16_t));
+        if (!rhs[a]) { ok = 0; break; }
+        memcpy(rhs[a], par[avail[a]], accn * sizeof(uint16_t));
+    }
     for (int i = 0; ok && i < nt; ++i) {
-        if (i == badidx) continue;
+        if (bad[i]) continue;
         char tp3[1200]; snprintf(tp3, sizeof tp3, "%s%s", pdir, names[i]);
         uint16_t *px3 = NULL; int w3, h3, n3, d3;
         if (zephyr_png_read_gen(tp3, &px3, &w3, &h3, &n3, &d3)) { ok = 0; break; }
         if (w3 != aw || h3 != ah || n3 != an || d3 != ad) ok = 0;
-        if (ok) { size_t nn = (size_t)w3 * (size_t)h3 * (size_t)n3; for (size_t k = 0; k < nn; ++k) acc[k] ^= px3[k]; }
+        if (ok) for (int a = 0; a < nbad; ++a) {
+            unsigned char c = zy_gf_coeff(avail[a], i);
+            if (c == 1) { for (size_t k = 0; k < accn; ++k) rhs[a][k] ^= px3[k]; }
+            else if (c) { for (size_t k = 0; k < accn; ++k) rhs[a][k] ^= zy_gf_mul16(px3[k], c); }
+        }
         free(px3);
     }
+    /* coefficient matrix + inverse */
+    unsigned char A[64 * 64], Minv[64 * 64];
+    for (int a = 0; ok && a < nbad; ++a)
+        for (int b = 0; b < nbad; ++b) A[(size_t)a * nbad + b] = zy_gf_coeff(avail[a], miss[b]);
+    if (ok && zy_gf_invert(nbad, A, Minv)) ok = 0;
     int rc = 1;
     if (ok) {
-        char tp3[1200]; snprintf(tp3, sizeof tp3, "%s%s", pdir, names[badidx]);
-        if (!zephyr_png_write_gen(tp3, acc, aw, ah, an, ad)) {
-            uint16_t *vx = NULL; int vw, vh, vn, vd;
-            if (!zephyr_png_read_gen(tp3, &vx, &vw, &vh, &vn, &vd)) {
-                float mvv = vd == 16 ? 65535.0f : 255.0f;
-                if (zephyr_tile_samples(vx, vw, vn, mvv)) rc = 0;
-                free(vx);
+        rc = 0;
+        uint16_t *xbuf = (uint16_t *)malloc(accn * sizeof(uint16_t));
+        float mvv = ad == 16 ? 65535.0f : 255.0f;
+        for (int b = 0; b < nbad && xbuf; ++b) {
+            memset(xbuf, 0, accn * sizeof(uint16_t));
+            for (int a = 0; a < nbad; ++a) {
+                unsigned char c = Minv[(size_t)b * nbad + a];
+                if (c == 1) { for (size_t k = 0; k < accn; ++k) xbuf[k] ^= rhs[a][k]; }
+                else if (c) { for (size_t k = 0; k < accn; ++k) xbuf[k] ^= zy_gf_mul16(rhs[a][k], c); }
             }
+            char tp3[1200]; snprintf(tp3, sizeof tp3, "%s%s", pdir, names[miss[b]]);
+            if (zephyr_png_write_gen(tp3, xbuf, aw, ah, an, ad)) { rc = 1; break; }
+            uint16_t *vx = NULL; int vw, vh, vn, vd;
+            if (zephyr_png_read_gen(tp3, &vx, &vw, &vh, &vn, &vd)) { rc = 1; break; }
+            if (!zephyr_tile_samples(vx, vw, vn, mvv)) rc = 1;
+            free(vx);
+            if (verbose) fprintf(stderr, "gaad-repair: reconstructed %s (GF solve, %d bad, %d parity used)\n", names[miss[b]], nbad, navail);
+            if (rc) break;
         }
-        if (verbose && !rc) fprintf(stderr, "gaad-repair: reconstructed %s from parity + %d survivors (verified header)\n", names[badidx], nt - 1);
+        free(xbuf);
     }
-    if (verbose && rc) fprintf(stderr, "gaad-repair: reconstruction failed for %s\n", names[badidx]);
-    free(acc); free(txt);
+    if (rhs) { for (int a = 0; a < nbad; ++a) free(rhs[a]); free(rhs); }
+    for (int j = 0; j < K; ++j) free(par[j]);
+    free(txt);
     return rc;
 }
 
@@ -2514,7 +2660,10 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--octave")) octave = 1;
         else if (!strcmp(argv[i], "--ref-margin")) ref_margin = 1;
         else if (!strcmp(argv[i], "--print-margin") && i + 1 < argc) print_margin = atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--parity")) parity = 1;
+        else if (!strcmp(argv[i], "--parity")) { parity = 1;
+            if (i + 1 < argc && argv[i + 1][0] >= '0' && argv[i + 1][0] <= '9' &&
+                (size_t)strspn(argv[i + 1], "0123456789") == strlen(argv[i + 1]))
+                parity = atoi(argv[++i]); }
         else if (!strcmp(argv[i], "--depth16")) p.depth = 16;
         else if (!strcmp(argv[i], "--rgba")) p.channels = 4;
         else if (!strcmp(argv[i], "--alpha-resid")) { p.alpha_mode = 1; p.channels = 4; }
