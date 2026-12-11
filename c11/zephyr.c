@@ -382,7 +382,9 @@ static void gl_polish(Spec *sp, int n_fft, int hop, size_t len, int iters, int u
        magnitudes; stop when relative magnitude-error improvement < 0.5%
        (min 6 iters). ZY_GL_EARLYSTOP=0 disables (A/B + regression). */
     int early_stop = 1;
-    { const char *es = getenv("ZY_GL_EARLYSTOP"); if (es && es[0] == '0') early_stop = 0; }
+    double gl_tol = 0.01; /* measured: 0.01 costs +0.001 logspec vs 0.005 at 1.6x fewer iters (row82) */
+    { const char *es = getenv("ZY_GL_EARLYSTOP"); if (es && es[0] == '0') early_stop = 0;
+      const char *et = getenv("ZY_GL_TOL"); if (et) { double v = atof(et); if (v > 0) gl_tol = v; } }
     double prev_err = 0;
     for (int it = 0; it < iters; ++it) {
         if (use_map) { if (istft_run_map(sp, n_fft, len, y)) break; }
@@ -403,7 +405,11 @@ static void gl_polish(Spec *sp, int n_fft, int hop, size_t len, int iters, int u
         spec_free(&ns);
         if (early_stop) {
             double err = err_den > 0 ? err_num / err_den : 0;
-            if (it >= 5 && prev_err > 0 && (prev_err - err) < prev_err * 0.005) break;
+            if (it >= 5 && prev_err > 0 && (prev_err - err) < prev_err * gl_tol) {
+                const char *dbg = getenv("ZY_GL_DEBUG");
+                if (dbg && dbg[0] == '1') fprintf(stderr, "gl_polish: stopped at iter %d/%d\n", it + 1, iters);
+                break;
+            }
             prev_err = err;
         }
     }
