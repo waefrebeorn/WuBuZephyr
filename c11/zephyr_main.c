@@ -1428,7 +1428,7 @@ static int do_gaad_decode(const char *poster_png, const char *out_wav, int gl_it
         }
     }
     float *all = NULL; size_t alln = 0, allcap = 0;
-    int ntiles = 0, nfail = 0, naligned = 0;
+    int ntiles = 0, nfail = 0, naligned = 0, nfallback = 0;
     const char *cur = txt;
     while (cur < txt + jlen && (cur = strstr(cur, "\"i\": ")) != NULL) {
         const char *end = strstr(cur, "},");
@@ -1460,6 +1460,7 @@ static int do_gaad_decode(const char *poster_png, const char *out_wav, int gl_it
             }
             cur = end + 1; continue;
         }
+        int tile_damaged = 0;
         /* per-tile alignment: photo warp residuals shift leaf rects by a
            few poster px, which destroys res512 composites (measured: 6px
            shift -> logspec 2.17 vs 0.37). Search the integer shift whose
@@ -1517,6 +1518,11 @@ static int do_gaad_decode(const char *poster_png, const char *out_wav, int gl_it
                     double s2 = gaad_hdr_score(canvas, pw, ph, pnch, sc, expb, ne, rx, ry, dx, dy, bwpx, bhpx);
                     if (s2 < best_sc) { best_sc = s2; bdx = dx; bdy = dy; }
                 }
+            /* destroyed tile detection: even the best shift cannot match
+               known header blocks (avg deviation > 32/255) => rect content
+               is garbage (painted over / occluded); prefer the exact
+               companion file over decoding the rubble */
+            if (ne > 0 && base_sc > 32.0 * (double)ne) tile_damaged = 1;
             if ((bdx || bdy) && best_sc < base_sc * 0.9) {
                 rx += bdx; ry += bdy;
                 if (rx < 0) { rw += rx; rx = 0; }
@@ -1574,11 +1580,16 @@ static int do_gaad_decode(const char *poster_png, const char *out_wav, int gl_it
         size_t frames = zephyr_tile_samples(tile, res, pnch, maxv);
         if (!frames) frames = (size_t)sr * 4;
         float *seg = (float *)malloc(sizeof(float) * frames);
-        if (!seg || zephyr_decode_gen(&p, tile, seg)) {
+        int drc = (seg && !tile_damaged) ? zephyr_decode_gen(&p, tile, seg) : -1;
+        if (!seg || drc) {
             float *xseg = NULL; size_t xfr = 0;
             if (!gaad_try_exact(poster_png, cur, olen, gl_iters, &xseg, &xfr)) {
                 if (gaad_append(&all, &alln, &allcap, xseg, xfr)) { free(xseg); free(seg); free(tile); break; }
-                free(xseg); ntiles++;
+                free(xseg); ntiles++; nfallback++;
+            } else if (tile_damaged && seg && !zephyr_decode_gen(&p, tile, seg)) {
+                /* no companion: rubble audio beats silence spectrally */
+                if (gaad_append(&all, &alln, &allcap, seg, frames)) { free(seg); free(tile); break; }
+                ntiles++;
             } else {
                 if (dur_s > 0 && gaad_append(&all, &alln, &allcap, NULL, (size_t)sr * (size_t)dur_s)) { free(seg); free(tile); break; }
                 nfail++;
@@ -1594,7 +1605,7 @@ static int do_gaad_decode(const char *poster_png, const char *out_wav, int gl_it
     free(canvas); free(txt);
     if (!alln) { fprintf(stderr, "gaad-decode: no tiles decoded\n"); free(all); return 1; }
     int rc = zephyr_wav_write(out_wav, all, 1, sr, alln, 1);
-    printf("gaad-decode: %d tiles (%d failed, %d aligned) -> %s (%zu frames)\n", ntiles, nfail, naligned, out_wav, alln);
+    printf("gaad-decode: %d tiles (%d failed, %d aligned, %d exact-fallback) -> %s (%zu frames)\n", ntiles, nfail, naligned, nfallback, out_wav, alln);
     free(all);
     return rc ? 1 : 0;
 }
