@@ -883,10 +883,11 @@ static int zy_bch_decode63(uint64_t cw, uint64_t *msg39) {
         S[j] = s;
     }
     if (!S[1] && !S[2] && !S[3] && !S[4] && !S[5] && !S[6] && !S[7] && !S[8]) { *msg39 = cw >> 24; return 1; }
-    /* Berlekamp-Massey over GF(64), 0-based seq s[k]=S[k+1]: connection
-       poly C(x)=1+c1 x+.. ; discrepancy d = s[n] + sum_{i=1..L} C_i s[n-i].
-       (Row119 fix: previous 1-based indexing let L exceed n, reading S[0]
-       uninitialised -- UB, hung at -O2 and mis-decoded at -O0.) */
+    /* Berlekamp-Massey over GF(64), 0-based seq s[k]=S[k+1]. Fixed form
+       (row121): B := C_old (not T) at L-update, b := d there. Previous form
+       stored T into B and never converged for >=3 errors (measured:
+       weight3/4 bad ~98% in python replica + C fuzz; weight<=2 passed,
+       which is why in-situ strips with <=2 bit errors decoded fine). */
     int s8[8]; for (int i = 0; i < 8; ++i) s8[i] = S[i + 1];
     int C[9] = {1}, B[9] = {1}; int L = 0, m = 1, bprev = 1;
     for (int n = 0; n < 8; ++n) {
@@ -896,7 +897,7 @@ static int zy_bch_decode63(uint64_t cw, uint64_t *msg39) {
         int T[9]; memcpy(T, C, sizeof T);
         int coef = zy_gf64_mul(d, zy_gf64_inv(bprev));
         for (int i = 0; i + m <= 8; ++i) T[i + m] ^= zy_gf64_mul(coef, B[i]);
-        if (2 * L <= n) { L = n + 1 - L; memcpy(B, T, sizeof B); bprev = d; m = 1; }
+        if (2 * L <= n) { L = n + 1 - L; memcpy(B, C, sizeof B); bprev = d; m = 1; }
         else m++;
         memcpy(C, T, sizeof C);
     }
