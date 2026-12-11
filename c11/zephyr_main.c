@@ -1394,6 +1394,36 @@ static int zy_redetect(const float *lum, int pw, int ph, double px0, double py0,
     return bx >= 0 ? nb : 0;
 }
 
+/* retry thresholds for threshold-on-failure rectify (row101): attempt 1 =
+   Otsu, attempt 2 = p5/p90 midpoint. Only used when the primary p5/p60
+   path fails to isolate finders (global Otsu regressed catastrophically,
+   audit #11 — failure-triggered only). */
+static float zy_thr_retry(const unsigned *hist, unsigned total, int attempt, float primary) {
+    if (attempt == 1) {
+        double sum = 0; for (int b = 0; b < 256; ++b) sum += (double)b * hist[b];
+        double sumB = 0, wB = 0, best = -1; int thr_b = 127;
+        for (int b = 0; b < 256; ++b) {
+            wB += hist[b]; sumB += (double)b * hist[b];
+            double wF = (double)total - wB;
+            if (wB <= 0 || wF <= 0) continue;
+            double mB = sumB / wB, mF = (sum - sumB) / wF;
+            double between = wB * wF * (mB - mF) * (mB - mF);
+            if (between > best) { best = between; thr_b = b; }
+        }
+        (void)primary;
+        return thr_b / 255.0f;
+    }
+    /* attempt 2: p5/p90 midpoint */
+    unsigned acc = 0, t5 = total / 20, t90 = total * 9 / 10;
+    int p5 = 0, p90 = 255; int seen = 0;
+    for (int b = 0; b < 256; ++b) {
+        acc += hist[b];
+        if (!seen && acc >= t5) { p5 = b; seen = 1; }
+        if (acc >= t90) { p90 = b; break; }
+    }
+    return ((p5 + p90) * 0.5f) / 255.0f;
+}
+
 static int do_rectify(const char *photo_path, const char *out_png, const char *sidecar_path) {
     uint16_t *px = NULL; int pw = 0, ph = 0, pnch = 0, pdepth = 8;
     if (zephyr_png_read_gen(photo_path, &px, &pw, &ph, &pnch, &pdepth)) {
@@ -1477,6 +1507,9 @@ static int do_rectify(const char *photo_path, const char *out_png, const char *s
        trimodal (bg/poster-white/dark content), Otsu rides to ~p60 and
        finder detection explodes (759 candidates, wrong quadrants on sim1).
        The p5/p60 midpoint measured correct on every sim; keep it. */
+    int scan_attempt = 0;
+    float thr_primary = thr;
+retry_scan:;
     ZyCand *cands = NULL; size_t nc = 0, ccap = 0;
     int *runs = malloc(sizeof(int) * (pw + 2));
     for (int y = 0; y < ph; y += 2) {
@@ -1507,7 +1540,17 @@ static int do_rectify(const char *photo_path, const char *out_png, const char *s
     }
     free(runs);
     fprintf(stderr, "rectify: %zu finder-profile candidates (thr %.3f)\n", nc, thr);
-    if (nc < 4) { fprintf(stderr, "rectify: too few candidates\n"); free(lum); free(cands); free(px); return 1; }
+    if (nc < 4) {
+        if (scan_attempt < 2) {
+            float old_thr = thr;
+            scan_attempt++;
+            thr = zy_thr_retry(hist, total, scan_attempt, thr_primary);
+            fprintf(stderr, "rectify: too few candidates at thr %.3f; retry %d with thr %.3f\n", old_thr, scan_attempt, thr);
+            free(cands); cands = NULL;
+            goto retry_scan;
+        }
+        fprintf(stderr, "rectify: too few candidates\n"); free(lum); free(cands); free(px); return 1;
+    }
     typedef struct { float x, y, exp; int n; float *mx, *my; } Cl;
     Cl *cls = NULL; size_t ncl = 0, clcap = 0;
     for (size_t i = 0; i < nc; ++i) {
@@ -1698,6 +1741,14 @@ static int do_rectify(const char *photo_path, const char *out_png, const char *s
         }
     }
     if (have < 4 && nmiss == 0) {
+        if (scan_attempt < 2) {
+            scan_attempt++;
+            float nthr = zy_thr_retry(hist, total, scan_attempt, thr_primary);
+            fprintf(stderr, "rectify: could not isolate at primary thr %.3f; retry %d with thr %.3f\n", thr_primary, scan_attempt, nthr);
+            thr = nthr;
+            free(cls); cls = NULL;
+            goto retry_scan;
+        }
         fprintf(stderr, "rectify: could not isolate 4 corner finders (%d quadrants, %zu clusters)\n", have, ncl);
         free(cls); free(lum); free(px); return 1;
     }
