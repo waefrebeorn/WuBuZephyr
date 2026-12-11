@@ -108,15 +108,38 @@ def main():
     for dx, dy in zip(kx, ky):
         kern[dy + ksize // 2, dx + ksize // 2] += 1.0
     kern /= kern.sum()
-    blurred = np.empty_like(arr0)
-    K = np.fft.rfft2(np.fft.ifftshift(np.pad(kern, ((0, Hh - ksize), (0, Ww - ksize)))))
-    for chn in range(3):
-        F = np.fft.rfft2(np.pad(arr0[:, :, chn], ((ksize // 2, ksize // 2), (ksize // 2, ksize // 2)))[:Hh + ksize - 1, :Ww + ksize - 1] if False else arr0[:, :, chn])
-        blurred[:, :, chn] = np.real(np.fft.irfft2(F * K))[:Hh, :Ww]
-    # edge wrap artefacts from FFT conv are acceptable (denim-like bg)
+    # ROW118 BUG FIX: the old FFT convolution (rfft2 of ifftshift-padded kernel
+    # times rfft2 of the unpadded image) does NOT implement the blur -- it
+    # destroys content (measured: TL finder row flat ~45, poster gone; the
+    # scen_motion XFAIL was partly this bug, not pure blur). Shift-average
+    # along the kernel taps is the true motion blur (verified row profile).
+    def motion_blur(img, taps):
+        acc = np.zeros_like(img)
+        for dx_, dy_ in taps:
+            acc += np.roll(np.roll(img, dy_, axis=0), dx_, axis=1)
+        return acc / len(taps)
+    taps17 = list(zip(kx.tolist(), ky.tolist()))
+    blurred = motion_blur(arr0, taps17)
     im = Image.fromarray(np.clip(blurred, 0, 255).astype("uint8"))
     save_jpg(im, "scen_motion")
     coords["scen_motion"] = truths_sim1
+
+    # 2b. milder motion blur len 9 (row118, handoff queue #3): pass-level
+    # candidate. Blur thresholds are module-relative (EndureQR controlled
+    # test: Gaussian cliff 0.5->0.6 module); len9 at um~13px photo = 0.69
+    # module along motion. Kernel built exactly as len17 above.
+    for nm_, ks_ in [("scen_motion9", 9), ("scen_motion13", 13)]:
+        t2 = np.linspace(-(ks_ // 2), ks_ // 2, ks_)
+        kx2 = np.round(t2 * np.cos(ang)).astype(int)
+        ky2 = np.round(t2 * np.sin(ang)).astype(int)
+        kern2 = np.zeros((ks_, ks_))
+        for dx2, dy2 in zip(kx2, ky2):
+            kern2[dy2 + ks_ // 2, dx2 + ks_ // 2] += 1.0
+        kern2 /= kern2.sum()
+        blurred2 = motion_blur(arr0, list(zip(kx2.tolist(), ky2.tolist())))
+        im2 = Image.fromarray(np.clip(blurred2, 0, 255).astype("uint8"))
+        save_jpg(im2, nm_)
+        coords[nm_] = truths_sim1
 
     # 3. thumb occlusion: dark ellipse over BR finder (photo coords)
     brx, bry = truths_sim1[3]

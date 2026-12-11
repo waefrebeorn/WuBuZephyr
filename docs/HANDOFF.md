@@ -7,7 +7,7 @@ phones, printers, chat-app recompression (JPEG/WebP/JXL/AVIF), and simulated
 phone photos (`rectify`: QR-finder homography + recovery ladder). Fidelity
 tiers range from exact per-tile files (waveform-exact) through GF(256) parity
 repair to JPEG-survivable grey spectral posters. Full measured record:
-`docs/CATALOG.md` (rows 1–117, every claim has a measurement).
+`docs/CATALOG.md` (rows 1–118, every claim has a measurement).
 
 ## Repo / build / test (verified commands)
 
@@ -42,7 +42,7 @@ repair to JPEG-survivable grey spectral posters. Full measured record:
   ladder), `atmos-encode/decode`, `quat-encode/decode`, `quat-vision`.
 - `c11/zephyr_png.c` — own PNG writer/reader. **Write paths are fclose-
   checked (row110): never bypass `zephyr_png_write_gen`/`zy_close_write`.**
-- `docs/CATALOG.md` rows 1–117 are the ground truth. `docs/STRATEGIES.md`
+- `docs/CATALOG.md` rows 1–118 are the ground truth. `docs/STRATEGIES.md`
   tiers, `docs/IMAGE_COMPRESSION.md` gauntlet, `docs/AUDIT_25.md`,
   `docs/SELF_IMPROVEMENT_25.md` process record. README “Current state”
   section is kept in sync.
@@ -67,8 +67,9 @@ snap-verify all corners → threshold retries → local-normalization retry
   Jacobian scoring + affine-first multi-site recovery, gated on any settled
   corner <0.6). hardsim + scen_gradient promoted to `check` (suite 13 PASS,
   only scen_motion XFAIL remains).
-- **scen_motion**: 17px directional blur > finder module → detection
-  garbage (xfail). Physical limit for profile method.
+- ~~scen_motion XFAIL~~ was a generator bug, FIXED row118 (FFT-conv in
+  scenarios.py destroyed the poster; shift-average now). True boundary:
+  len17 passes exact, len21 fails. Motion sims are pass-level checks.
 - QR timing tracks measured NEGATIVE (detection pollution), removed row113.
 - Upfront local-normalization and Otsu both regressed benign sims; only
   failure-triggered retries are safe. Pattern: **every rectify change must
@@ -86,8 +87,11 @@ snap-verify all corners → threshold retries → local-normalization retry
    per-corner homography-Jacobian template scoring (skew 0.28 -> 0.94,
    kills the false-fire) + affine-first multi-site recovery. Queue
    renumbered by the next agent.
-3. Motion-blur scenario at len 9 (milder) as a pass-level sim; deblur
-   pre-pass only if measured.
+3. ~~Motion-blur scenario at len 9 as a pass-level sim~~ DONE row118
+   (generator bug; len9/13/17 all pass exact, boundary at len21).
+   Deblur pre-pass: NOT built -- unneeded <=17; scorer prototypes were
+   measured on broken files (void). If >=21 recovery is wanted, scorer =
+   end-to-end rectify acceptance; C FFT bench 1.77s full-res Wiener.
 4. BCH-style format-info block in the margin (sidecar redundancy):
    encode canvas/gate in margin modules; rectify cross-checks sidecar.
 5. Generative-image minting experiment (image models drawing decodable
