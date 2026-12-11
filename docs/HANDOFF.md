@@ -7,7 +7,7 @@ phones, printers, chat-app recompression (JPEG/WebP/JXL/AVIF), and simulated
 phone photos (`rectify`: QR-finder homography + recovery ladder). Fidelity
 tiers range from exact per-tile files (waveform-exact) through GF(256) parity
 repair to JPEG-survivable grey spectral posters. Full measured record:
-`docs/CATALOG.md` (rows 1–131, every claim has a measurement).
+`docs/CATALOG.md` (rows 1–132, every claim has a measurement).
 
 ## Repo / build / test (verified commands)
 
@@ -42,7 +42,7 @@ repair to JPEG-survivable grey spectral posters. Full measured record:
   ladder), `atmos-encode/decode`, `quat-encode/decode`, `quat-vision`.
 - `c11/zephyr_png.c` — own PNG writer/reader. **Write paths are fclose-
   checked (row110): never bypass `zephyr_png_write_gen`/`zy_close_write`.**
-- `docs/CATALOG.md` rows 1–131 are the ground truth. `docs/STRATEGIES.md`
+- `docs/CATALOG.md` rows 1–132 are the ground truth. `docs/STRATEGIES.md`
   tiers, `docs/IMAGE_COMPRESSION.md` gauntlet, `docs/AUDIT_25.md`,
   `docs/SELF_IMPROVEMENT_25.md` process record. README “Current state”
   section is kept in sync.
@@ -90,7 +90,7 @@ snap-verify all corners → threshold retries → local-normalization retry
 3. ~~Motion-blur scenario at len 9 as a pass-level sim~~ DONE row118
    (generator bug; len9/13/17 all pass exact, boundary at len21).
    Deblur search BUILT row129 (failure-path acceptance search; envelope
-   L<=37+ row130).
+   L<=65 row132).
 4. ~~BCH-style format-info block in the margin~~ DONE row119: BCH(63,39)
    t=4, two margin strips, rectify cross-checks canvas/gate/res/depth
    (wrong-sidecar now detectable same-margin; different-margin = unreadable).

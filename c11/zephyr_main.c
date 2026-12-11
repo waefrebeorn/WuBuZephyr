@@ -1835,7 +1835,7 @@ static int zy_deblur_stage1(const float *lum, int pw, int ph, unsigned total,
     typedef struct { int L, A, sc; } Cand;
     Cand all[256]; int na = 0;
     for (int ang = 0; ang < 180; ang += 10)
-        for (int L2 = 5; L2 <= 17; L2 += 2) {
+        for (int L2 = 5; L2 <= 27; L2 += 2) { /* row132: grid to full L<=55 (lit caps ~50-70px) */
             zy_wiener_plane(hl, dl, hw, hh, L2, (double)ang, 0.01);
             unsigned h2[256]; memset(h2, 0, sizeof h2);
             for (size_t i2 = 0; i2 < (size_t)hw * hh; ++i2) { int b = (int)(dl[i2] * 255.0f); if (b > 255) b = 255; if (b < 0) b = 0; h2[b]++; }
