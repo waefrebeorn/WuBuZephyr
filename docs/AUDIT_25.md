@@ -87,7 +87,7 @@ Items marked DONE were implemented and measured in this audit round (bin48+).
 18b. **DONE — proportional cram bend** (bin51): Hamilton largest-remainder
     scaling replaces the uniform cap raise; cascade tiers 23-24/12/6s
     (was flat 17s); non-mixed sidecar identical vs casc36. Catalog row90.
-19b. **RS-style cross-tile erasure coding**: octave companions + exact
+19b. DONE v1 (bin58-59, catalog row94) — XOR +1 parity over exact tile files, gaad-repair reconstructs one lost/corrupt tile byte-identical; GF(256) multi-parity queued as v2. Original item: **RS-style cross-tile erasure coding**: octave companions + exact
     fallback (rows 40/76) are 1+1 redundancy. True interleaved RS across
     tiles (CIRC, arXiv:2409.07429: tensor-product RS for burst loss in
     images) would recover *destroyed* tiles from survivors. Big feature;
