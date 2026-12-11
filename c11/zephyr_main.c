@@ -1045,7 +1045,7 @@ static int do_gaad_shapes_encode(const char *in_wav, const char *out_png, Zephyr
         poster_h += 2 * print_margin;
     }
     uint16_t *canvas = (uint16_t *)calloc((size_t)poster * (size_t)poster_h * (size_t)nch_out, sizeof(uint16_t));
-    int Tbuf = (octave && T < 1024) ? 1024 : T;
+    int Tbuf = (octave && T < 2048) ? 2048 : T; /* row127: octave = next rung (<=2048 here) */
     uint16_t *tile = (uint16_t *)malloc(sizeof(uint16_t) * (size_t)Tbuf * Tbuf * (size_t)nch_out);
     if (!canvas || !tile) { free(ch); free(canvas); free(tile); return 1; }
     /* json sidecar path: <out>.shapes.json */
@@ -1076,7 +1076,11 @@ static int do_gaad_shapes_encode(const char *in_wav, const char *out_png, Zephyr
                 long area = (long)lv[i].w * (long)lv[i].h;
                 int lr = area >= 512L * 512L ? 1024 : (area >= 256L * 256L ? 512 : 256);
                 if (lr > T) lr = T;
-                gt_cap[i] = lr >= 1024 ? 16 : (lr >= 512 ? 8 : 4);
+                /* row127: duration cap from the rung table (256:4, 512:8...);
+                   intermediate rungs interpolate by ladder dur_secs */
+                gt_cap[i] = 4;
+                for (int ri = 0; ri < zy_res_ladder_n; ++ri)
+                    if (zy_res_ladder[ri].res <= lr) gt_cap[i] = zy_res_ladder[ri].dur_secs;
                 capsum += gt_cap[i];
             }
             if (capsum < total_s) {
@@ -1153,7 +1157,13 @@ static int do_gaad_shapes_encode(const char *in_wav, const char *out_png, Zephyr
                396x245 would all fall to 256 -- measured v3 bug, tile0 lo
                res256 dur16 SNR -0.00 = cram collapse) */
             long area = (long)lv[i].w * (long)lv[i].h;
-            lres = area >= 512L * 512L ? 1024 : (area >= 256L * 256L ? 512 : 256);
+            /* row127: nearest ladder rung to sqrt(area) (pyramid 1:1 texel
+               rule), floored at 256, capped by poster --res */
+            { double want = sqrt((double)area); double bd = 1e30; int br = 256;
+              for (int ri = 0; ri < zy_res_ladder_n; ++ri) {
+                  double d = fabs(log((double)zy_res_ladder[ri].res) - log(want > 0 ? want : 256));
+                  if (d < bd) { bd = d; br = zy_res_ladder[ri].res; } }
+              lres = br < 256 ? 256 : br; }
             if (lres > T) lres = T;
             tp.res = lres;
             tp.n_fft = zephyr_ladder_fft(lres); /* row126 per-tier matched FFT */
@@ -1224,20 +1234,23 @@ static int do_gaad_shapes_encode(const char *in_wav, const char *out_png, Zephyr
                 }
             }
         }
-        /* octave redundancy: hi-res (1024) companion exact file for ch0 when
-           the leaf tile is below 1024 (composite unchanged) */
+        /* octave redundancy: next-rung companion exact file for ch0 (row127:
+           was fixed 1024; composite unchanged) */
         char hi_part[512] = "";
-        if (octave && tile_ok && lres < 1024) {
+        int octave_res = 0;
+        for (int ri = 0; ri < zy_res_ladder_n; ++ri)
+            if (zy_res_ladder[ri].res == lres && ri + 1 < zy_res_ladder_n) octave_res = zy_res_ladder[ri + 1].res;
+        if (octave && tile_ok && octave_res > lres && octave_res <= 2048) {
             float *segbuf = (float *)calloc(segf, sizeof(float));
             if (segbuf) {
                 size_t avail = frames - cursor < segf ? frames - cursor : segf;
                 memcpy(segbuf, ch + cursor, avail * sizeof(float));
-                ZephyrParams tp2 = tp; tp2.res = 1024;
+                ZephyrParams tp2 = tp; tp2.res = octave_res; tp2.n_fft = zephyr_ladder_fft(octave_res);
                 char hpath[1024];
                 snprintf(hpath, sizeof hpath, "%s", tpath);
-                char *hd = strrchr(hpath, '.'); if (hd) strcpy(hd, "_hi1024.png");
+                char *hd = strrchr(hpath, '.'); if (hd) snprintf(hd, 32, "_hi%d.png", octave_res);
                 if (!zephyr_encode_gen(&tp2, segbuf, segf, tile)) {
-                    if (!zephyr_png_write_gen(hpath, tile, 1024, 1024, nch_out, tp.depth == 16 ? 16 : 8)) {
+                    if (!zephyr_png_write_gen(hpath, tile, octave_res, octave_res, nch_out, tp.depth == 16 ? 16 : 8)) {
                         const char *hbn = zy_path_base(hpath);
                         snprintf(hi_part, sizeof hi_part, ", \"hi_file\": \"%s\"", hbn);
                     }

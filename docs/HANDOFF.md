@@ -7,7 +7,7 @@ phones, printers, chat-app recompression (JPEG/WebP/JXL/AVIF), and simulated
 phone photos (`rectify`: QR-finder homography + recovery ladder). Fidelity
 tiers range from exact per-tile files (waveform-exact) through GF(256) parity
 repair to JPEG-survivable grey spectral posters. Full measured record:
-`docs/CATALOG.md` (rows 1–126, every claim has a measurement).
+`docs/CATALOG.md` (rows 1–127, every claim has a measurement).
 
 ## Repo / build / test (verified commands)
 
@@ -42,7 +42,7 @@ repair to JPEG-survivable grey spectral posters. Full measured record:
   ladder), `atmos-encode/decode`, `quat-encode/decode`, `quat-vision`.
 - `c11/zephyr_png.c` — own PNG writer/reader. **Write paths are fclose-
   checked (row110): never bypass `zephyr_png_write_gen`/`zy_close_write`.**
-- `docs/CATALOG.md` rows 1–126 are the ground truth. `docs/STRATEGIES.md`
+- `docs/CATALOG.md` rows 1–127 are the ground truth. `docs/STRATEGIES.md`
   tiers, `docs/IMAGE_COMPRESSION.md` gauntlet, `docs/AUDIT_25.md`,
   `docs/SELF_IMPROVEMENT_25.md` process record. README “Current state”
   section is kept in sync.
