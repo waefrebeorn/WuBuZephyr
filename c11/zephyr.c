@@ -230,9 +230,10 @@ static int stft_run(const float *y, size_t len, int n_fft, int hop, Spec *sp)
         for (int b = 0; b < bins; ++b) {
             float r = re[b], ii = im[b];
             float m = sqrtf(r * r + ii * ii);
-            float ph = atan2f(ii, r);
             size_t o = (size_t)b * frames + f;
-            sp->mag[o] = m; sp->sinp[o] = sinf(ph); sp->cosp[o] = cosf(ph);
+            sp->mag[o] = m;
+            if (m > 0.0f) { float inv = 1.0f / m; sp->sinp[o] = ii * inv; sp->cosp[o] = r * inv; }
+            else { sp->sinp[o] = 0.0f; sp->cosp[o] = 1.0f; }
         }
     }
     sp->bins = bins; sp->frames = frames;
@@ -267,9 +268,10 @@ static int stft_run_map(const float *y, size_t len, int n_fft, int frames, Spec 
         for (int b = 0; b < bins; ++b) {
             float r = re[b], ii = im[b];
             float m = sqrtf(r * r + ii * ii);
-            float ph = atan2f(ii, r);
             size_t o = (size_t)b * frames + f;
-            sp->mag[o] = m; sp->sinp[o] = sinf(ph); sp->cosp[o] = cosf(ph);
+            sp->mag[o] = m;
+            if (m > 0.0f) { float inv = 1.0f / m; sp->sinp[o] = ii * inv; sp->cosp[o] = r * inv; }
+            else { sp->sinp[o] = 0.0f; sp->cosp[o] = 1.0f; }
         }
     }
     sp->bins = bins; sp->frames = frames;
@@ -409,8 +411,7 @@ static void gl_polish(Spec *sp, int n_fft, int hop, size_t len, int iters, int u
         for (int i = 0; i < sp->bins * nf; ++i) {
             /* project consistent phase onto the model magnitude (classic GL):
                direction from the re-analysed frame, magnitude stays model's */
-            float p = atan2f(ns.sinp[i], ns.cosp[i]);
-            sp->sinp[i] = sinf(p); sp->cosp[i] = cosf(p);
+            sp->sinp[i] = ns.sinp[i]; sp->cosp[i] = ns.cosp[i]; /* stored phasor is already unit: atan2+sin/cos round-trip is identity */
             err_num += fabs((double)ns.mag[i] - sp->mag[i]);
             err_den += sp->mag[i];
         }
