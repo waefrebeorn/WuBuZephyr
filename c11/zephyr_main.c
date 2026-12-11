@@ -2840,8 +2840,11 @@ hull_done:;
            failure class (self-improvement #11) */
         char dstp[1200]; snprintf(dstp, sizeof dstp, "%s.shapes.json", out_png);
         FILE *sf2 = fopen(sidecar_path, "rb"); FILE *df2 = fopen(dstp, "wb");
-        if (sf2 && df2) { char buf[8192]; size_t rd; while ((rd = fread(buf, 1, sizeof buf, sf2)) > 0) fwrite(buf, 1, rd, df2); }
-        if (sf2) fclose(sf2); if (df2) fclose(df2);
+        int copyok = 0;
+        if (sf2 && df2) { char buf[8192]; size_t rd; copyok = 1; while ((rd = fread(buf, 1, sizeof buf, sf2)) > 0) if (fwrite(buf, 1, rd, df2) != rd) copyok = 0; }
+        if (sf2) fclose(sf2);
+        if (df2 && zy_close_write(df2, dstp)) copyok = 0;
+        if (!copyok) fprintf(stderr, "rectify: WARNING sidecar copy to %s failed (disk full?) -- gaad-decode will need the original sidecar path\n", dstp);
     }
     printf("rectify: %s -> %s (%dx%d photo %dx%d)\n", photo_path, out_png, CW, CH, pw, ph);
     return 0;
