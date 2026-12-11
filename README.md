@@ -210,7 +210,7 @@ Env knobs (decode): `ZY_GL_TOL` (early-stop tolerance, default 0.01),
 `ZY_DEBUG_FLUX=1` (onset diagnostics; output-neutral since the audit),
 `ZY_RECTIFY_BLUR=1` (halftone descreen pre-blur for rectify).
 
-## Current state (measured, catalog rows 25-104)
+## Current state (measured, catalog rows 25-112)
 
 Every v2 tile now carries **vision furniture** in decoder-free zones
 (zero measured damage: test SNRs and legacy bytes identical):
@@ -226,13 +226,22 @@ composite is the map, tiles are the data):
   durations, fractal-mini whole-canvas embedded in the smallest leaf.
 - **`--hilbert`**: pow2 grid in Hilbert-curve order — measured best
   locality on real music (corr 0.304 vs row-major 0.066), path-continuous.
+  `--hilbert N`: arbitrary cell count (aspect-fit grid in downmapped
+  curve order; clamped to leaf cap and audio duration).
 - **`--mixed-res`**: per-leaf 256/512/1024 matched to leaf display size
   (compact 8px-header layout makes res256 tiles decodable; res128 is a
   documented ~0 dB thumbnail limit, not an audio tier).
 - **`--octave`**: hi-res 1024 companion file per tile (+5.7…+7.5 dB).
+- **`--print-margin N`**: quiet zone + QR-style corner/mid-edge finders,
+  edge ticks, step bars — for phone-photo recovery (`rectify`).
+- **`--parity K`**: GF(256) Vandermonde parity files (K≤32); `gaad-repair`
+  reconstructs any m≤K lost/corrupt exact tiles byte-identical
+  (P₀ = XOR, backward compatible with row94 posters).
 
-Flagship artifact (full 187 s song): Hilbert 3168×1960 `--gate 1068`,
-64 tiles + 64 octave companions; tile0 10.05 dB (lo) → 16.73 dB (hi).
+Flagship artifact (full 187 s song): v4 — Hilbert 3168×1960 `--gate 64
+--depth16`, print margin 160, 64 tiles + 64 octave companions + 2 GF
+parity files; photo/inverted/diagonal-destroyed phone sims all decode
+full-length (logspec 0.228/0.228/0.255).
 
 Transport laws (honest, no cheating): phasor packs survive JPEG
 4:4:4 at PNG parity and die at 4:2:0 (subsampling, not DCT, is the
@@ -244,10 +253,22 @@ Stereo spatial pack: `quat-encode`/`quat-decode` (Q = L + jR, RGBA16,
 27.3 dB round-trip) and `quat-vision` (Marshall mapping: brightness =
 magnitude, hue = IID pan, saturation = IPD coherence, log-freq warp).
 
-Recovery tiers, best to last resort: octave hi-res companions >
-exact per-tile files > composite-only `gaad-decode poster.png out.wav`
-(sidecar gate/peaks repair the ZH header; spectral envelope + level
-recover, waveform phase does not survive composite downsampling).
+Recovery tiers, best to last resort: exact per-tile files (GF-parity
+repaired byte-identical by `gaad-repair`; `gaad-decode` auto-repairs) >
+octave hi-res companions (score-triggered fallback) >
+composite-only `gaad-decode poster.png out.wav` (sidecar gate/peaks
+repair the ZH header; spectral envelope + level recover, waveform
+phase does not survive composite downsampling) > alignment +
+silence-fill degenerate tiles (timeline preserved).
+
+Print/photo tier (`rectify photo.png out.png sidecar.json`): QR-finder
+detection + homography (sub-pixel audited), mid-edge LSQ anchors,
+finder recovery ladder (3-corner completion + re-detection → 2-corner
+adjacent/diagonal hypotheses → pair cascade → hull rescue), impostor
+guards (quad validation, snap-verify, mid-agreement audit), aspect-
+axis label normalization, warmth-cue auto-flip for inverted photos,
+threshold retries on isolation failure. Regression suite:
+`tools/rectify_suite.sh` (7 generated sims, deterministic assets).
 Teaching aid: `refstrip` / `--ref-margin` renders six known tokens
 (silence/tones/harmonics/noise/clicks) through the identical pipeline
 as a few-shot reference strip beside any poster.
