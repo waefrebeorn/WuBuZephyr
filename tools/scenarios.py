@@ -128,7 +128,7 @@ def main():
     # candidate. Blur thresholds are module-relative (EndureQR controlled
     # test: Gaussian cliff 0.5->0.6 module); len9 at um~13px photo = 0.69
     # module along motion. Kernel built exactly as len17 above.
-    for nm_, ks_ in [("scen_motion9", 9), ("scen_motion13", 13)]:
+    for nm_, ks_ in [("scen_motion9", 9), ("scen_motion13", 13), ("scen_motion21", 21), ("scen_motion25", 25)]:
         t2 = np.linspace(-(ks_ // 2), ks_ // 2, ks_)
         kx2 = np.round(t2 * np.cos(ang)).astype(int)
         ky2 = np.round(t2 * np.sin(ang)).astype(int)

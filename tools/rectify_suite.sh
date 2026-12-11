@@ -20,7 +20,7 @@ check() { # name tol
   name=$1; tol=$2
   photo="$A/$name.png"
   case "$name" in
-    sim1|hardsim|rot38-hull|rot215-hull|scen_gradient|scen_motion|scen_motion9|scen_motion13|scen_occlude|scen_curve|scen_lowlight|scen_glare) side="$A/posterA.png.shapes.json" ;;
+    sim1|hardsim|rot38-hull|rot215-hull|scen_gradient|scen_motion|scen_motion9|scen_motion13|scen_motion21|scen_motion25|scen_occlude|scen_curve|scen_lowlight|scen_glare) side="$A/posterA.png.shapes.json" ;;
     *) side="$A/posterB.png.shapes.json" ;;
   esac
   case "$name" in
@@ -51,7 +51,7 @@ check_xfail() { # name tol -- known-limit tracker: XPASS counts as FAIL (promote
   name=$1; tol=$2
   photo="$A/$name.png"
   case "$name" in
-    sim1|hardsim|rot38-hull|rot215-hull|scen_gradient|scen_motion|scen_motion9|scen_motion13|scen_occlude|scen_curve|scen_lowlight|scen_glare) side="$A/posterA.png.shapes.json" ;;
+    sim1|hardsim|rot38-hull|rot215-hull|scen_gradient|scen_motion|scen_motion9|scen_motion13|scen_motion21|scen_motion25|scen_occlude|scen_curve|scen_lowlight|scen_glare) side="$A/posterA.png.shapes.json" ;;
     *) side="$A/posterB.png.shapes.json" ;;
   esac
   [ -f "$photo" ] || return 0
@@ -87,6 +87,8 @@ check scen_gradient 10
 check scen_motion 16
 check scen_motion9 16
 check scen_motion13 16
+check scen_motion21 16
+check scen_motion25 16
 echo "SUITE checks=$checks fails=$fails"
 if [ "$checks" -eq 0 ]; then echo "SUITE ERROR: no sims found (false-green guard)"; exit 2; fi
 exit $fails
