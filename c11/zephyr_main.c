@@ -584,10 +584,10 @@ static int do_poster_encode(const char *in_wav, const char *out_png, ZephyrParam
         FILE *jf = fopen(jpath, "w");
         if (jf) {
             fprintf(jf, "{\n  \"codec\": \"Zephyr-HD GAAD poster (C11)\",\n  \"layout\": \"gaad-golden-order grid v1.1\",\n"
-                        "  \"poster\": [%d, %d],\n  \"tile_res\": %d,\n  \"seg_secs\": %d,\n"
+                        "  \"poster\": [%d, %d],\n  \"tile_res\": %d, \"n_fft\": %d,\n  \"seg_secs\": %d,\n"
                         "  \"duration_secs_requested\": %d,\n  \"sample_rate\": %d,\n  \"channels\": %d,\n"
                         "  \"segments\": %d,\n  \"duration_secs\": %d,\n  \"png_depth\": %d,\n  \"png_channels\": %d,\n  \"pred\": %d,\n  \"gate_mode\": %d,\n  \"alpha_mode\": %d\n}\n",
-                    poster, poster, T, p->duration_secs, p->duration_secs, sr, nch, nseg,
+                    poster, poster, T, p->n_fft, p->duration_secs, p->duration_secs, sr, nch, nseg,
                     nseg * p->duration_secs, p->depth, nch_out, p->pred, p->gate_mode, p->alpha_mode);
             if (zy_close_write(jf, jpath)) return 1;
         }
@@ -3433,7 +3433,7 @@ static int do_quat_encode(const char *in_wav, const char *out_png, ZephyrParams 
     { /* quat PNGs carry no header: sidecar records sr/duration (row89 audit) */
       char jp[1200]; snprintf(jp, sizeof jp, "%s.quat.json", out_png);
       FILE *jf = fopen(jp, "w");
-      if (jf) { fprintf(jf, "{\n  \"sample_rate\": %d,\n  \"duration_secs\": %d,\n  \"frames\": %zu\n}\n", sr, p->duration_secs, want); zy_close_write(jf, jp); }
+      if (jf) { fprintf(jf, "{\n  \"sample_rate\": %d,\n  \"duration_secs\": %d,\n  \"frames\": %zu,\n  \"n_fft\": %d, \"res\": %d\n}\n", sr, p->duration_secs, want, p->n_fft, p->res); zy_close_write(jf, jp); }
     }
     printf("quat-encoded -> %s (%dx%d RGBA16)\n", out_png, W, H);
     return 0;
@@ -3451,6 +3451,8 @@ static int do_quat_decode(const char *in_png, const char *out_wav, ZephyrParams 
         const char *q;
         if ((q = strstr(buf, "\"sample_rate\""))) { int v = atoi(strchr(q, ':') + 1); if (v > 0) p->sample_rate = v; }
         if ((q = strstr(buf, "\"duration_secs\""))) { int v = atoi(strchr(q, ':') + 1); if (v > 0) p->duration_secs = v; }
+        if ((q = strstr(buf, "\"n_fft\""))) { int v = atoi(strchr(q, ':') + 1); if (v >= 256 && (v & (v - 1)) == 0) p->n_fft = v; }
+        if ((q = strstr(buf, "\"res\""))) { int v = atoi(strchr(q, ':') + 1); if (v >= 64) p->res = v; }
       }
     }
     size_t n = (size_t)p->sample_rate * (size_t)p->duration_secs;
