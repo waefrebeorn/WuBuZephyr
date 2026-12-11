@@ -1167,6 +1167,32 @@ static int zy_scan_center(const float *lum, int pw, int ph, float thr,
     if (found) *out = bestc;
     return found;
 }
+/* local re-detection grid: relaxed-threshold probes around (px0,py0);
+   both axes must agree (zy_scan_center). Returns probe hits, snaps nearest
+   agreeing centre to (outx,outy); -1 dist if none. Shared by the 3-corner
+   completion and the 2-corner hypothesis scoring. */
+static int zy_redetect(const float *lum, int pw, int ph, double px0, double py0, double win,
+                       double *outx, double *outy)
+{
+    double bx = -1, by = -1, bd = 1e30;
+    int nb = 0;
+    for (double gy = py0 - win; gy <= py0 + win; gy += 16) {
+        for (double gx = px0 - win; gx <= px0 + win; gx += 16) {
+            double cy2, cx2;
+            if (gx < 2 || gy < 2 || gx > pw - 3 || gy > ph - 3) continue;
+            if (!zy_scan_center(lum, pw, ph, 0.80, (int)gx, (int)gy, 1, &cy2)) continue;
+            if (fabs(cy2 - gy) > 70) continue;
+            if (!zy_scan_center(lum, pw, ph, 0.80, (int)gx, (int)(cy2 + 0.5), 0, &cx2)) continue;
+            if (fabs(cx2 - gx) > 70) continue;
+            double dd = (cx2 - px0) * (cx2 - px0) + (cy2 - py0) * (cy2 - py0);
+            nb++;
+            if (dd < bd) { bd = dd; bx = cx2; by = cy2; }
+        }
+    }
+    if (bx >= 0) { *outx = bx; *outy = by; }
+    return bx >= 0 ? nb : 0;
+}
+
 static int do_rectify(const char *photo_path, const char *out_png, const char *sidecar_path) {
     uint16_t *px = NULL; int pw = 0, ph = 0, pnch = 0, pdepth = 8;
     if (zephyr_png_read_gen(photo_path, &px, &pw, &ph, &pnch, &pdepth)) {
@@ -1322,6 +1348,7 @@ static int do_rectify(const char *photo_path, const char *out_png, const char *s
         if (d > bestd[qi]) { bestd[qi] = d; fp[qi][0] = cls[i].x; fp[qi][1] = cls[i].y; }
     }
     for (int q2 = 0; q2 < 4; ++q2) if (bestd[q2] > 0) have++;
+    int miss_list[2]; int nmiss = 0;
     if (have == 3) {
         /* one finder destroyed (e.g. specular glare washout, measured harshFB):
            complete by parallelogram (affine approx of the homography); the
@@ -1335,34 +1362,110 @@ static int do_rectify(const char *photo_path, const char *out_png, const char *s
         fp[miss][0] = fp[a1][0] + fp[a2][0] - fp[opp][0];
         fp[miss][1] = fp[a1][1] + fp[a2][1] - fp[opp][1];
         fprintf(stderr, "rectify: quadrant %d missing, parallelogram completion (%.0f,%.0f)\n", miss, fp[miss][0], fp[miss][1]);
-        /* local re-detection: glare raises black modules toward white, so
-           re-scan a window with a relaxed threshold (grid of zy_scan_center
-           probes, both axes must agree) and snap to any surviving pattern */
-        {
-            double px0 = fp[miss][0], py0 = fp[miss][1];
-            double bx = -1, by = -1, bd = 1e30;
-            int nb2 = 0;
-            for (double gy = py0 - 450; gy <= py0 + 450; gy += 16) {
-                for (double gx = px0 - 450; gx <= px0 + 450; gx += 16) {
-                    double cy2, cx2;
-                    if (gx < 2 || gy < 2 || gx > pw - 3 || gy > ph - 3) continue;
-                    if (!zy_scan_center(lum, pw, ph, 0.80, (int)gx, (int)gy, 1, &cy2)) continue;
-                    if (fabs(cy2 - gy) > 70) continue;
-                    if (!zy_scan_center(lum, pw, ph, 0.80, (int)gx, (int)(cy2 + 0.5), 0, &cx2)) continue;
-                    if (fabs(cx2 - gx) > 70) continue;
-                    double dd = (cx2 - px0) * (cx2 - px0) + (cy2 - py0) * (cy2 - py0);
-                    nb2++;
-                    if (dd < bd) { bd = dd; bx = cx2; by = cy2; }
+        miss_list[nmiss++] = miss;
+    } else if (have == 2) {
+        /* Two finders destroyed. Quadrant LABELS are unreliable here (the
+           mean-of-clusters split skews when finders vanish — measured on
+           the twofinder sim: true BL+BR labelled 2+1), so discard labels,
+           take the two found centres, and score 4 hypotheses (found edge =
+           poster horizontal x2 signs / vertical x2 signs; missing pair by
+           rotating the edge 90deg scaled by the poster finder-quad aspect,
+           the Robust-QR two-finder construction) by local re-detection
+           snaps near the predicted missing points. Best hypothesis wins;
+           labels come from the hypothesis template. Assumes the poster is
+           not photographed inverted (documented limitation). */
+        double pts[2][2]; int npts = 0;
+        for (int q2 = 0; q2 < 4; ++q2) if (bestd[q2] > 0 && npts < 2) { pts[npts][0] = fp[q2][0]; pts[npts][1] = fp[q2][1]; npts++; }
+        if (npts == 2) {
+            double ex = pts[1][0] - pts[0][0], ey = pts[1][1] - pts[0][1];
+            double elen = hypot(ex, ey);
+            double wh = hypot(pc[1][0] - pc[0][0], pc[1][1] - pc[0][1]);
+            double wv = hypot(pc[2][0] - pc[0][0], pc[2][1] - pc[0][1]);
+            if (elen > 20 && wh > 0 && wv > 0) {
+                double ux = ex / elen, uy = ey / elen;
+                double F1[2], F2[2];
+                if (pts[0][0] * ux + pts[0][1] * uy <= pts[1][0] * ux + pts[1][1] * uy) { memcpy(F1, pts[0], sizeof F1); memcpy(F2, pts[1], sizeof F2); }
+                else { memcpy(F1, pts[1], sizeof F1); memcpy(F2, pts[0], sizeof F2); }
+                /* templates: [0]=horiz+ [1]=horiz- [2]=vert+ [3]=vert-;
+                   lab[0..3] = corner labels for (F1,F2,M1,M2) */
+                static const int lab[4][4] = {{0,1,2,3},{2,3,0,1},{0,2,1,3},{1,3,0,2}};
+                double best_score = -1e30; int best_h = -1;
+                double best_fp[4][2];
+                for (int h = 0; h < 4; ++h) {
+                    double offmag = (h < 2) ? wv * (elen / wh) : wh * (elen / wv);
+                    double sgn = (h == 0 || h == 2) ? 1.0 : -1.0;
+                    double ox = -uy * offmag * sgn, oy = ux * offmag * sgn; /* perp of edge */
+                    double cand[4][2];
+                    cand[0][0] = F1[0]; cand[0][1] = F1[1];
+                    cand[1][0] = F2[0]; cand[1][1] = F2[1];
+                    cand[2][0] = F1[0] + ox; cand[2][1] = F1[1] + oy;
+                    cand[3][0] = F2[0] + ox; cand[3][1] = F2[1] + oy;
+                    double score = 0; int snaps = 0;
+                    for (int mi = 2; mi < 4; ++mi) {
+                        double sx, sy;
+                        int hits = zy_redetect(lum, pw, ph, cand[mi][0], cand[mi][1], 700, &sx, &sy);
+                        if (hits > 0) {
+                            snaps++;
+                            double dd = hypot(sx - cand[mi][0], sy - cand[mi][1]);
+                            score += 1000.0 - dd;
+                            cand[mi][0] = sx; cand[mi][1] = sy;
+                        }
+                    }
+                    score += snaps * 100000.0;
+                    if (score > best_score) { best_score = score; best_h = h; memcpy(best_fp, cand, sizeof cand); }
+                }
+                if (best_h >= 0 && best_score > 0) {
+                    for (int q2 = 0; q2 < 4; ++q2) { fp[lab[best_h][q2]][0] = best_fp[q2][0]; fp[lab[best_h][q2]][1] = best_fp[q2][1]; }
+                    miss_list[nmiss++] = lab[best_h][2];
+                    miss_list[nmiss++] = lab[best_h][3];
+                    fprintf(stderr, "rectify: 2-corner completion hypothesis %d (snaps score %.0f) corners "
+                            "TL(%.0f,%.0f) TR(%.0f,%.0f) BL(%.0f,%.0f) BR(%.0f,%.0f)\n",
+                            best_h, best_score, fp[0][0], fp[0][1], fp[1][0], fp[1][1], fp[2][0], fp[2][1], fp[3][0], fp[3][1]);
                 }
             }
-            if (bx >= 0) {
-                fprintf(stderr, "rectify: re-detected missing finder at (%.0f,%.0f) (%d probes)\n", bx, by, nb2);
-                fp[miss][0] = bx; fp[miss][1] = by;
-            }
         }
-    } else if (have < 4) {
+    }
+    if (have < 4 && nmiss == 0) {
         fprintf(stderr, "rectify: could not isolate 4 corner finders (%d quadrants, %zu clusters)\n", have, ncl);
         free(cls); free(lum); free(px); return 1;
+    }
+    for (int mi = 0; mi < nmiss; ++mi) {
+        int miss = miss_list[mi];
+        /* local re-detection snap (window 450; the 2-corner path already
+           snapped at 700 during hypothesis scoring, this re-snaps tight) */
+        double sx, sy;
+        if (zy_redetect(lum, pw, ph, fp[miss][0], fp[miss][1], 450, &sx, &sy)) {
+            fprintf(stderr, "rectify: re-detected missing finder %d at (%.0f,%.0f)\n", miss, sx, sy);
+            fp[miss][0] = sx; fp[miss][1] = sy;
+        }
+    }
+    {   /* label-rotation normalization: quadrant labels (and 2-corner
+           templates) can come out rotated when the photo is strongly
+           rotated or the quadrant split skews. The 4 found points are
+           right; rotate the LABEL assignment (cyclic, preserves order) to
+           the rotation where poster-down (BL/BR row) points most toward
+           photo-down. Identity for upright photos (all prior sims). */
+        int bestrot = 0; double bestdy = -1e30;
+        for (int rot = 0; rot < 4; ++rot) {
+            /* label L(rot, corner c): mapping corner->point index:
+               rot0: TL0 TR1 BL2 BR3; rot1(cw): TL=oldBL TR=oldTL BL=oldBR BR=oldTR ... */
+            int idx[4];
+            for (int c = 0; c < 4; ++c) idx[c] = (c + rot) % 4; /* cyclic shift on (TL,TR,BR,BL) order below */
+            /* our fp order is TL,TR,BL,BR; cyclic order is TL->TR->BR->BL = indices 0,1,3,2 */
+            static const int cyc[4] = {0,1,3,2};
+            double P[4][2];
+            for (int k = 0; k < 4; ++k) { int src = cyc[(k + rot) % 4]; P[cyc[k]][0] = fp[src][0]; P[cyc[k]][1] = fp[src][1]; }
+            (void)idx;
+            double dy = (P[2][1] + P[3][1]) * 0.5 - (P[0][1] + P[1][1]) * 0.5;
+            if (dy > bestdy) { bestdy = dy; bestrot = rot; }
+        }
+        if (bestrot) {
+            static const int cyc[4] = {0,1,3,2};
+            double P[4][2];
+            for (int k = 0; k < 4; ++k) { int src = cyc[(k + bestrot) % 4]; P[cyc[k]][0] = fp[src][0]; P[cyc[k]][1] = fp[src][1]; }
+            memcpy(fp, P, sizeof P);
+            fprintf(stderr, "rectify: label rotation normalized (rot %d, poster-down dy %.0f)\n", bestrot, bestdy);
+        }
     }
     /* cross-check refinement (ZXing): vertical scan fixes y, then a
        horizontal re-scan at the new y fixes x; two passes */
@@ -1413,6 +1516,14 @@ static int do_rectify(const char *photo_path, const char *out_png, const char *s
     int rc = zephyr_png_write_gen(out_png, out, CW, CH, pnch, pdepth);
     free(out);
     if (rc) { fprintf(stderr, "rectify: write failed\n"); return 1; }
+    {   /* auto-copy sidecar next to the rectified poster: gaad-decode needs
+           "<poster>.shapes.json" and forgetting the cp was a recurring
+           failure class (self-improvement #11) */
+        char dstp[1200]; snprintf(dstp, sizeof dstp, "%s.shapes.json", out_png);
+        FILE *sf2 = fopen(sidecar_path, "rb"); FILE *df2 = fopen(dstp, "wb");
+        if (sf2 && df2) { char buf[8192]; size_t rd; while ((rd = fread(buf, 1, sizeof buf, sf2)) > 0) fwrite(buf, 1, rd, df2); }
+        if (sf2) fclose(sf2); if (df2) fclose(df2);
+    }
     printf("rectify: %s -> %s (%dx%d photo %dx%d)\n", photo_path, out_png, CW, CH, pw, ph);
     return 0;
 }
@@ -1460,9 +1571,12 @@ static void gaad_repair_header(uint16_t *tile, int res, int pnch, float maxv, in
         vals[blk] = (int)(sum / (HH * hbw) / sc + 0.5f);
     }
     vals[0] = 'Z'; vals[1] = 'H';
-    if (vals[2] != 2 && vals[2] != 3) vals[2] = 3;
+    if (vals[2] != 2 && vals[2] != 3 && vals[2] != 4) vals[2] = 3;
     vals[3] = (res / 16) & 0xFF; vals[4] = ((res / 16) >> 8) & 0xFF;
-    { int sri = zephyr_sr_index(sr); vals[5] = sri >= 0 ? sri : sr / 1000; } /* v4 index form (audit #1) */
+    /* sr block form must match the tile's ver byte: v4=index, v2/v3=sr/1000.
+       Writing index form into a v3 tile made tile_samples read 8000 Hz
+       (measured: 1.8M vs 4.8M frames on a bin36-era poster). */
+    { int sri = zephyr_sr_index(sr); vals[5] = (vals[2] == 4 && sri >= 0) ? sri : sr / 1000; }
     if (vals[6] != 1 && vals[6] != 2 && vals[6] != 4 && vals[6] != 8 && vals[6] != 16) vals[6] = 8;
     if (dur_s > 0) vals[7] = dur_s;
     if (vals[7] < 1 || vals[7] > 3600) vals[7] = dur_s > 0 ? dur_s : 4;
@@ -1501,6 +1615,22 @@ static int gaad_append(float **all, size_t *alln, size_t *allcap, const float *s
 typedef struct { int blk; float val; } GaadExpBlk;
 /* header-match score for a candidate tile shift: mean abs deviation of
    known ZH block means (0..255 scale) from sidecar-truth values */
+static float gaad_blk_mean(const uint16_t *canvas, int pw, int ph, int pnch, float sc,
+                           int rx, int ry, int blk, float bwpx, float bhpx)
+{
+    float fx0 = rx + blk * bwpx, fy0 = ry;
+    int x0 = (int)(fx0 + 0.5f), y0 = (int)(fy0 + 0.5f);
+    int x1 = (int)(fx0 + bwpx + 0.5f), y1 = (int)(fy0 + bhpx + 0.5f);
+    if (x0 < 0) x0 = 0; if (y0 < 0) y0 = 0;
+    if (x1 > pw) x1 = pw; if (y1 > ph) y1 = ph;
+    double sm = 0; int cnt = 0;
+    for (int yy = y0; yy < y1; ++yy) {
+        const uint16_t *rp = canvas + ((size_t)yy * pw + x0) * (size_t)pnch;
+        for (int xx = x0; xx < x1; ++xx) { sm += rp[(xx - x0) * pnch]; cnt++; }
+    }
+    return cnt ? (float)(sm / cnt) / sc : 0.0f;
+}
+
 static double gaad_hdr_score(const uint16_t *canvas, int pw, int ph, int pnch, float sc,
                              const GaadExpBlk *expb, int ne, int rx, int ry, int dx, int dy,
                              float bwpx, float bhpx) {
@@ -1639,12 +1769,16 @@ static int do_gaad_decode(const char *poster_png, const char *out_wav, int gl_it
         {
             const int hbw = res >= 512 ? 16 : (res >= 256 ? 8 : 4);
             float sc = maxv / 255.0f;
+            float sxr = (float)rw / (float)res, syr = (float)rh / (float)res;
+            float bwpx = hbw * sxr, bhpx = 16.0f * syr;
             GaadExpBlk expb[40]; int ne = 0;
             expb[ne++] = (GaadExpBlk){0, (float)'Z'};
             expb[ne++] = (GaadExpBlk){1, (float)'H'};
             expb[ne++] = (GaadExpBlk){3, (float)((res / 16) & 0xFF)};
             expb[ne++] = (GaadExpBlk){4, (float)((res / 16) >> 8)};
-            { int sri = zephyr_sr_index(sr); expb[ne++] = (GaadExpBlk){5, (float)(sri >= 0 ? sri : sr / 1000)}; }
+            { int sri = zephyr_sr_index(sr);
+              float ver2 = gaad_blk_mean(canvas, pw, ph, pnch, sc, rx, ry, 2, bwpx, bhpx);
+              expb[ne++] = (GaadExpBlk){5, (float)((ver2 > 3.5f && sri >= 0) ? sri : sr / 1000)}; } /* ver-aware sr expectation */
             if (dur_s > 0) expb[ne++] = (GaadExpBlk){7, (float)dur_s};
             if (gate >= 0) {
                 expb[ne++] = (GaadExpBlk){9, (float)(((gate & 16) ? 2 : 0) | ((gate & 32) ? 8 : 0) | ((gate & 64) ? 4 : 0))};
@@ -1672,8 +1806,7 @@ static int do_gaad_decode(const char *poster_png, const char *out_wav, int gl_it
                     }
                 }
             }
-            float sxr = (float)rw / (float)res, syr = (float)rh / (float)res;
-            float bwpx = hbw * sxr, bhpx = 16.0f * syr;
+
             int range = (int)(14.0f * rect_sx + 0.5f);
             if (range < 3) range = 3; if (range > 14) range = 14;
             double best_sc = gaad_hdr_score(canvas, pw, ph, pnch, sc, expb, ne, rx, ry, 0, 0, bwpx, bhpx);
@@ -2068,6 +2201,16 @@ int main(int argc, char **argv)
     ZephyrParams p; zephyr_default_params(&p);
     int poster_px = 2048, poster_h = 2048, golden_time = 0, layout_hilbert = 0, mixed_res = 0, octave = 0, ref_margin = 0, print_margin = 0;
     const char *cmd = argv[1];
+    if (!strcmp(cmd, "version")) {
+        printf("zephyr %s (binaries: /tmp/zephyr_binNN numbered; build stamp below)\n",
+#ifdef ZY_BUILD
+               ZY_BUILD
+#else
+               "unstamped-dev"
+#endif
+              );
+        return 0;
+    }
     if (!strcmp(cmd, "test")) return do_test();
     const char *in = NULL, *out = NULL;
     for (int i = 2; i < argc; ++i) {
