@@ -1076,6 +1076,44 @@ static int zy_solve8(double A[8][9], double x[8]) {
    finders (1:1:3:1:1 row profile, QR-code method), homography-warp the
    photo back to the flat poster canvas so gaad-decode can read it.
    This is the camera-of-phone recovery path for printed posters. */
+/* ZXing-style cross-check: scan one row/column through the estimated
+   center for the 1:1:3:1:1 run window nearest the estimate (row scans
+   alone bias y on tilted patterns; vertical scan fixes y, horizontal
+   re-scan then fixes x). Returns 1 and *out=center on success. */
+static int zy_scan_center(const float *lum, int pw, int ph, float thr,
+                          int x, int y, int vert, double *out) {
+    int n = vert ? ph : pw;
+    int *runs = malloc(sizeof(int) * (size_t)(n + 2));
+    float *line = malloc(sizeof(float) * (size_t)n);
+    if (!runs || !line) { free(runs); free(line); return 0; }
+    for (int i = 0; i < n; ++i) line[i] = vert ? lum[(size_t)i * pw + x] : lum[(size_t)y * pw + i];
+    int ns = 0;
+    runs[ns++] = 0;
+    for (int i = 1; i < n; ++i)
+        if ((line[i] < thr) != (line[i-1] < thr)) runs[ns++] = i;
+    runs[ns++] = n;
+    int first_dark = (line[0] < thr) ? 1 : 0;
+    double target = vert ? (double)y : (double)x;
+    double bestd = 1e18, bestc = 0; int found = 0;
+    for (int i = 0; i + 4 < ns; ++i) {
+        int is_dark = (i % 2 == 0) ? first_dark : !first_dark;
+        if (!is_dark) continue;
+        int l1 = runs[i+1]-runs[i], l2 = runs[i+2]-runs[i+1], l3 = runs[i+3]-runs[i+2],
+            l4 = runs[i+4]-runs[i+3], l5 = runs[i+5]-runs[i+4];
+        if (l1 <= 0 || l2 <= 0 || l3 <= 0 || l4 <= 0 || l5 <= 0) continue;
+        double tot = l1 + l2 + l3 + l4 + l5, exp = tot / 7.0;
+        if (exp < 3.0) continue;
+        if (fabs(l1-exp) < exp*0.7 && fabs(l2-exp) < exp*0.7 && fabs(l3-3*exp) < exp*1.4 &&
+            fabs(l4-exp) < exp*0.7 && fabs(l5-exp) < exp*0.7) {
+            double c = runs[i] + l1 + l2 + l3 * 0.5;
+            double d = fabs(c - target);
+            if (d < bestd && d < 80.0) { bestd = d; bestc = c; found = 1; }
+        }
+    }
+    free(runs); free(line);
+    if (found) *out = bestc;
+    return found;
+}
 static int do_rectify(const char *photo_path, const char *out_png, const char *sidecar_path) {
     uint16_t *px = NULL; int pw = 0, ph = 0, pnch = 0, pdepth = 8;
     if (zephyr_png_read_gen(photo_path, &px, &pw, &ph, &pnch, &pdepth)) {
@@ -1205,6 +1243,17 @@ static int do_rectify(const char *photo_path, const char *out_png, const char *s
     if (have < 4) {
         fprintf(stderr, "rectify: could not isolate 4 corner finders (%d quadrants, %zu clusters)\n", have, ncl);
         free(cls); free(lum); free(px); return 1;
+    }
+    /* cross-check refinement (ZXing): vertical scan fixes y, then a
+       horizontal re-scan at the new y fixes x; two passes */
+    for (int q3 = 0; q3 < 4; ++q3) {
+        for (int pass = 0; pass < 2; ++pass) {
+            double nc2;
+            int xi = (int)(fp[q3][0] + 0.5), yi = (int)(fp[q3][1] + 0.5);
+            if (xi >= 0 && xi < pw && zy_scan_center(lum, pw, ph, thr, xi, yi, 1, &nc2) && fabs(nc2 - fp[q3][1]) < 60) fp[q3][1] = nc2;
+            xi = (int)(fp[q3][0] + 0.5); yi = (int)(fp[q3][1] + 0.5);
+            if (yi >= 0 && yi < ph && zy_scan_center(lum, pw, ph, thr, xi, yi, 0, &nc2) && fabs(nc2 - fp[q3][0]) < 60) fp[q3][0] = nc2;
+        }
     }
     fprintf(stderr, "rectify: finders TL(%.0f,%.0f) TR(%.0f,%.0f) BL(%.0f,%.0f) BR(%.0f,%.0f)\n",
             fp[0][0], fp[0][1], fp[1][0], fp[1][1], fp[2][0], fp[2][1], fp[3][0], fp[3][1]);
