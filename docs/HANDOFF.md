@@ -7,7 +7,7 @@ phones, printers, chat-app recompression (JPEG/WebP/JXL/AVIF), and simulated
 phone photos (`rectify`: QR-finder homography + recovery ladder). Fidelity
 tiers range from exact per-tile files (waveform-exact) through GF(256) parity
 repair to JPEG-survivable grey spectral posters. Full measured record:
-`docs/CATALOG.md` (rows 1–118, every claim has a measurement).
+`docs/CATALOG.md` (rows 1–119, every claim has a measurement).
 
 ## Repo / build / test (verified commands)
 
@@ -42,7 +42,7 @@ repair to JPEG-survivable grey spectral posters. Full measured record:
   ladder), `atmos-encode/decode`, `quat-encode/decode`, `quat-vision`.
 - `c11/zephyr_png.c` — own PNG writer/reader. **Write paths are fclose-
   checked (row110): never bypass `zephyr_png_write_gen`/`zy_close_write`.**
-- `docs/CATALOG.md` rows 1–118 are the ground truth. `docs/STRATEGIES.md`
+- `docs/CATALOG.md` rows 1–119 are the ground truth. `docs/STRATEGIES.md`
   tiers, `docs/IMAGE_COMPRESSION.md` gauntlet, `docs/AUDIT_25.md`,
   `docs/SELF_IMPROVEMENT_25.md` process record. README “Current state”
   section is kept in sync.
@@ -92,8 +92,10 @@ snap-verify all corners → threshold retries → local-normalization retry
    Deblur pre-pass: NOT built -- unneeded <=17; scorer prototypes were
    measured on broken files (void). If >=21 recovery is wanted, scorer =
    end-to-end rectify acceptance; C FFT bench 1.77s full-res Wiener.
-4. BCH-style format-info block in the margin (sidecar redundancy):
-   encode canvas/gate in margin modules; rectify cross-checks sidecar.
+4. ~~BCH-style format-info block in the margin~~ DONE row119: BCH(63,39)
+   t=4, two margin strips, rectify cross-checks canvas/gate/res/depth
+   (wrong-sidecar now detectable same-margin; different-margin = unreadable).
+   BM decoder had an -O2-hang UB bug (1-based indexing) -- fixed 0-based.
 5. Generative-image minting experiment (image models drawing decodable
    posters) — research only so far; frame as experiment, not roadmap.
 6. Continue the devil's-advocate rows: every load-bearing claim gets a

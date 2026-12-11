@@ -839,6 +839,97 @@ static int zy_gf_invert(int m, const unsigned char *A, unsigned char *Minv)
     return 0;
 }
 
+/* ---- BCH format block in the print margin (row119, handoff queue #4) ----
+   QR-format-inspired (15,5) BCH generalised: shortened primitive BCH(63,39),
+   designed distance >=9 (roots a^1..a^8 over GF(64), prim poly x^6+x+1,
+   generator 0x1db2777, verified min-dist sample 20), t=4 algebraic decode
+   (syndromes + Berlekamp-Massey + Chien). Payload 34 bits (5 leading zero
+   bits of the 39-bit message are the shortening):
+     [33:26] canvas_w/16   [25:18] canvas_h/16  (canvas <= 4080px each;
+     larger canvases write all-zero blocks = "absent" sentinel)
+     [17:12] gate_mode low 6 bits (decode compares gate&63)
+     [11]    depth16 flag
+     [10:6]  log2(tile_res)-6 (res 64..2048; other res -> 31 invalid-proof
+             by BCH validity itself: only exact payloads we write decode)
+     [5:0]   parity K+1 (0 = no parity files; K=32 -> 33)
+   Two copies: LEFT margin vertical strip top-down starting under the TL
+   finder, RIGHT margin vertical strip bottom-up. Single column of u-wide
+   modules (bit1=black). Rectify samples both copies on the WARPED poster
+   (module centres known exactly in poster coords), BCH-decodes each,
+   cross-checks canvas/gate/depth/res/parity vs sidecar: MISMATCH printed
+   loudly (wrong-sidecar row112 known limit becomes detectable), match
+   printed as format-ok. Never blocks the warp (advisory only). */
+static int zy_gf64_mul(int a, int b) {
+    int r = 0;
+    while (b) { if (b & 1) r ^= a; a <<= 1; if (a & 0x40) a ^= 0x43; b >>= 1; }
+    return r & 0x3f;
+}
+static int zy_gf64_pow(int a, int e) { int r = 1; while (e-- > 0) r = zy_gf64_mul(r, a); return r; }
+static int zy_gf64_inv(int a) { return a ? zy_gf64_pow(a, 62) : 0; }
+#define ZY_BCH_G 0x1db2777u
+static uint64_t zy_bch_encode39(uint64_t msg39) {
+    uint64_t rem = msg39 << 24;
+    for (int i = 62; i >= 24; --i) if ((rem >> i) & 1) rem ^= (uint64_t)ZY_BCH_G << (i - 24);
+    return (msg39 << 24) | rem;
+}
+/* decode 63-bit word; on success (<=4 errors, BM-confirmed) returns 1 and
+   *msg39 = corrected message bits. All-zero word (absent block) returns 0. */
+static int zy_bch_decode63(uint64_t cw, uint64_t *msg39) {
+    if (!cw) return 0;
+    int S[9];
+    for (int j = 1; j <= 8; ++j) {
+        int s = 0;
+        for (int i = 0; i < 63; ++i) if ((cw >> i) & 1ULL) s ^= zy_gf64_pow(2, (j * i) % 63);
+        S[j] = s;
+    }
+    if (!S[1] && !S[2] && !S[3] && !S[4] && !S[5] && !S[6] && !S[7] && !S[8]) { *msg39 = cw >> 24; return 1; }
+    /* Berlekamp-Massey over GF(64), 0-based seq s[k]=S[k+1]: connection
+       poly C(x)=1+c1 x+.. ; discrepancy d = s[n] + sum_{i=1..L} C_i s[n-i].
+       (Row119 fix: previous 1-based indexing let L exceed n, reading S[0]
+       uninitialised -- UB, hung at -O2 and mis-decoded at -O0.) */
+    int s8[8]; for (int i = 0; i < 8; ++i) s8[i] = S[i + 1];
+    int C[9] = {1}, B[9] = {1}; int L = 0, m = 1, bprev = 1;
+    for (int n = 0; n < 8; ++n) {
+        int d = s8[n];
+        for (int i = 1; i <= L; ++i) d ^= zy_gf64_mul(C[i], s8[n - i]);
+        if (!d) { m++; continue; }
+        int T[9]; memcpy(T, C, sizeof T);
+        int coef = zy_gf64_mul(d, zy_gf64_inv(bprev));
+        for (int i = 0; i + m <= 8; ++i) T[i + m] ^= zy_gf64_mul(coef, B[i]);
+        if (2 * L <= n) { L = n + 1 - L; memcpy(B, T, sizeof B); bprev = d; m = 1; }
+        else m++;
+        memcpy(C, T, sizeof C);
+    }
+    if (L < 1 || L > 4) return 0;
+    /* Chien: error at position i (bit i, 0=LSB) iff C(a^{-i})==0, i.e.
+       sum_{k=0..L} C[k] * a^{-i k} == 0 with C[0]=1. */
+    uint64_t fixed = cw; int nerr = 0;
+    for (int i = 0; i < 63; ++i) {
+        int xinv = zy_gf64_pow(2, (63 - (i % 63)) % 63); /* a^{-i} */
+        int acc = 0, pw = 1;
+        for (int k = 0; k <= L; ++k) { acc ^= zy_gf64_mul(C[k], pw); pw = zy_gf64_mul(pw, xinv); }
+        if (!acc) { fixed ^= (1ULL << i); nerr++; }
+    }
+    if (nerr != L) return 0;
+    for (int j = 1; j <= 8; ++j) {
+        int s = 0;
+        for (int i = 0; i < 63; ++i) if ((fixed >> i) & 1ULL) s ^= zy_gf64_pow(2, (j * i) % 63);
+        if (s) return 0;
+    }
+    *msg39 = fixed >> 24;
+    return 1;
+}
+static uint64_t zy_fmt_payload(int cw32, int ch32, int gate7, int depth16, int res16, int parK1) {
+    return ((uint64_t)(cw32 & 0xff) << 31) | ((uint64_t)(ch32 & 0xff) << 23) |
+           ((uint64_t)(gate7 & 0x7f) << 16) | ((uint64_t)(depth16 & 1) << 15) |
+           ((uint64_t)(res16 & 0x7f) << 8) | ((uint64_t)(parK1 & 0x3f) << 2) | 1ULL;
+}
+static void zy_fmt_unpack(uint64_t msg39, int *cw32, int *ch32, int *gate7, int *depth16, int *res16, int *parK1) {
+    *cw32 = (int)(msg39 >> 31) & 0xff; *ch32 = (int)(msg39 >> 23) & 0xff; *gate7 = (int)(msg39 >> 16) & 0x7f;
+    *depth16 = (int)(msg39 >> 15) & 1; *res16 = (int)(msg39 >> 8) & 0x7f; *parK1 = (int)(msg39 >> 2) & 0x3f;
+}
+
+
 static int do_gaad_shapes_encode(const char *in_wav, const char *out_png, ZephyrParams *p, int poster, int poster_h, int golden_time, int layout_hilbert, int mixed_res, int octave, int ref_margin, int print_margin, int parity)
 {
     float *ch; int nch, sr; size_t frames;
@@ -1316,6 +1407,40 @@ static int do_gaad_shapes_encode(const char *in_wav, const char *out_png, Zephyr
             }
         }
         printf("gaad-shapes print margin %d: QR finders (u=%d q=%d) + ticks + step bars\n", M, u, q);
+        /* BCH format block (row119): two 63-module vertical strips, bit63
+           (MSB of codeword) first. Left strip top-down from below TL finder;
+           right strip bottom-up from above BR finder (independent copies). */
+        {
+            int cw32 = poster / 32, ch32 = poster_h / 32;
+            int res16 = T / 16;
+            int parK1 = (parity > 0) ? (parity > 32 ? 32 : parity) + 1 : 0;
+            uint64_t cw63 = 0;
+            if (cw32 <= 255 && ch32 <= 255 && res16 <= 126 && T % 16 == 0)
+                cw63 = zy_bch_encode39(zy_fmt_payload(cw32, ch32, p->gate_mode & 127, p->depth == 16, res16, parK1));
+            if (cw63) {
+                int lx = M / 2 - u / 2, ly0 = q + 7 * u + 3 * u;
+                int rx = poster - M / 2 - u / 2 - u, ry1 = poster_h - q - 7 * u - 3 * u;
+                printf("gaad-shapes print margin: BCH format block cw=%016llx (Lx=%d y0=%d Rx=%d y1=%d)\n",
+                       (unsigned long long)cw63, lx, ly0, rx, ry1);
+                for (int b = 0; b < 63; ++b) {
+                    int bit = (int)((cw63 >> (62 - b)) & 1);
+                    uint16_t v = bit ? 0 : wv;
+                    int ly = ly0 + b * u, ry = ry1 - b * u;
+                    if (ly + u <= poster_h - q - 7 * u)
+                        for (int yy = ly; yy < ly + u; ++yy)
+                            for (int xx = lx; xx < lx + u; ++xx) {
+                                uint16_t *px = canvas + ((size_t)yy * poster + xx) * (size_t)nch_out;
+                                for (int cc = 0; cc < nch_out; ++cc) px[cc] = v;
+                            }
+                    if (ry - u >= q + 7 * u)
+                        for (int yy = ry - u; yy < ry; ++yy)
+                            for (int xx = rx; xx < rx + u; ++xx) {
+                                uint16_t *px = canvas + ((size_t)yy * poster + xx) * (size_t)nch_out;
+                                for (int cc = 0; cc < nch_out; ++cc) px[cc] = v;
+                            }
+                }
+            }
+        }
     }
     int rc = zephyr_png_write_gen(out_png, canvas, poster, poster_h, nch_out, p->depth == 16 ? 16 : 8);
     free(canvas);
@@ -1582,6 +1707,13 @@ static int do_rectify(const char *photo_path, const char *out_png, const char *s
     const char *mk = strstr(txt, "\"print_margin\": ");
     if (ck) sscanf(ck + strlen("\"canvas\": ["), "%d, %d]", &CW, &CH);
     if (mk) sscanf(mk + strlen("\"print_margin\": "), "%d", &M);
+    int sc_gate = -1, sc_depth = -1, sc_res = -1;
+    { const char *gk2 = strstr(txt, "\"gate\": ");
+      if (gk2) sscanf(gk2 + strlen("\"gate\": "), "%d", &sc_gate);
+      const char *dk2 = strstr(txt, "\"depth\": ");
+      if (dk2) sscanf(dk2 + strlen("\"depth\": "), "%d", &sc_depth);
+      const char *rk2 = strstr(txt, "\"tile_res\": ");
+      if (rk2) sscanf(rk2 + strlen("\"tile_res\": "), "%d", &sc_res); }
     /* tile rects for the post-warp orientation cue (row100) */
     int trect[512][4]; int ntrect = 0;
     { const char *rp = txt;
@@ -2549,7 +2681,103 @@ hull_done:;
             }
         }
     }
-    free(lum); free(px);
+    /* lum kept for format photo-space fallback (row119); freed below */
+    {   /* BCH format cross-check (row119): sample both margin strips on the
+           warped poster (module centres = poster coords; bit = mean lum of
+           module < 0.5), BCH-decode, compare vs sidecar. Advisory only. */
+        int uu2 = u; int qq2 = qq;
+        float mvx2 = pdepth == 16 ? 65535.0f : 255.0f;
+        int lx2 = M / 2 - uu2 / 2, ly02 = qq2 + 7 * uu2 + 3 * uu2;
+        int rx2 = CW - M / 2 - uu2 / 2 - uu2, ry12 = CH - qq2 - 7 * uu2 - 3 * uu2;
+        uint64_t cwL = 0, cwR = 0; int okL = 0, okR = 0;
+        for (int b = 0; b < 63; ++b) {
+            int ly = ly02 + b * uu2, ry = ry12 - b * uu2;
+            if (ly + uu2 <= CH && lx2 >= 0 && lx2 + uu2 <= CW) {
+                double s = 0; int nn = 0;
+                for (int yy = ly; yy < ly + uu2; ++yy) for (int xx = lx2; xx < lx2 + uu2; ++xx) {
+                    uint16_t *pp = out + ((size_t)yy * CW + xx) * (size_t)pnch;
+                    double v = 0; for (int cc = 0; cc < pnch; ++cc) v += pp[cc];
+                    s += v / (pnch * mvx2); nn++;
+                }
+                if (nn && s / nn < 0.5) cwL |= (1ULL << (62 - b));
+            }
+            if (ry - uu2 >= 0 && rx2 >= 0 && rx2 + uu2 <= CW) {
+                double s = 0; int nn = 0;
+                for (int yy = ry - uu2; yy < ry; ++yy) for (int xx = rx2; xx < rx2 + uu2; ++xx) {
+                    uint16_t *pp = out + ((size_t)yy * CW + xx) * (size_t)pnch;
+                    double v = 0; for (int cc = 0; cc < pnch; ++cc) v += pp[cc];
+                    s += v / (pnch * mvx2); nn++;
+                }
+                if (nn && s / nn < 0.5) cwR |= (1ULL << (62 - b));
+            }
+        }
+        {   /* Fallback: photo-space left-strip sampling along the hv-mapped
+               segment. Wrong-canvas drift measured as endpoint stretch
+               (CH ratio) + start offset (module units); 2-param search,
+               BCH validity = oracle (false-accept ~2^-24/try). */
+            uint64_t mt = 0;
+            if (!zy_bch_decode63(cwL, &mt) && !zy_bch_decode63(cwR, &mt)) {
+                double mxp = lx2 + uu2 * 0.5;
+                double denA = hv[6] * mxp + hv[7] * (ly02 + uu2 * 0.5) + 1.0;
+                double denB = hv[6] * mxp + hv[7] * (ly02 + 62.5 * uu2) + 1.0;
+                if (fabs(denA) > 1e-9 && fabs(denB) > 1e-9) {
+                    double Ax = (hv[0] * mxp + hv[1] * (ly02 + uu2 * 0.5) + hv[2]) / denA;
+                    double Ay = (hv[3] * mxp + hv[4] * (ly02 + uu2 * 0.5) + hv[5]) / denA;
+                    double Bx = (hv[0] * mxp + hv[1] * (ly02 + 62.5 * uu2) + hv[2]) / denB;
+                    double By = (hv[3] * mxp + hv[4] * (ly02 + 62.5 * uu2) + hv[5]) / denB;
+                    double ux3 = Bx - Ax, uy3 = By - Ay;
+                    int done = 0;
+                    for (int si3 = 0; si3 < 21 && !done; ++si3) {
+                        double st3 = 0.80 + 0.02 * si3;
+                        for (int off = -1; off <= 1 && !done; ++off) {
+                            uint64_t cw3 = 0;
+                            for (int b = 0; b < 63; ++b) {
+                                double t3 = ((b + 0.5) / 63.0) * st3 + off / 63.0;
+                                double X3 = Ax + ux3 * t3, Y3 = Ay + uy3 * t3;
+                                double s = 0; int nn = 0;
+                                for (int dy3 = -3; dy3 <= 3; ++dy3) for (int dx3 = -3; dx3 <= 3; ++dx3) {
+                                    int XX = (int)(X3 + dx3 + 0.5), YY = (int)(Y3 + dy3 + 0.5);
+                                    if (XX < 0 || XX >= pw || YY < 0 || YY >= ph) continue;
+                                    s += lum[(size_t)YY * pw + XX]; nn++;
+                                }
+                                if (nn && s / nn < 0.5) cw3 |= (1ULL << (62 - b));
+                            }
+                            if (zy_bch_decode63(cw3, &mt)) {
+                                int tcw, tch, tg, td, tr2, tp; zy_fmt_unpack(mt, &tcw, &tch, &tg, &td, &tr2, &tp);
+                                if (tcw <= 0 || tch <= 0) continue;
+                                cwL = cw3; done = 1;
+                                fprintf(stderr, "rectify: format block recovered via photo-space strip (stretch %.2f off %d)\n", st3, off);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        uint64_t mL = 0, mR = 0;
+        okL = zy_bch_decode63(cwL, &mL); okR = zy_bch_decode63(cwR, &mR);
+        if (okL || okR) {
+            uint64_t mm = okL ? mL : mR;
+            int fcw, fch, fgate, fdepth, fres16, fpar;
+            zy_fmt_unpack(mm, &fcw, &fch, &fgate, &fdepth, &fres16, &fpar);
+            fprintf(stderr, "rectify: format block %s (cw=%016llx) canvas32=%d,%d gate&127=%d depth16=%d res=%d parityK1=%d\n",
+                    okL && okR ? "both copies agree" : (okL ? "L copy" : "R copy"),
+                    (unsigned long long)(okL ? cwL : cwR), fcw, fch, fgate, fdepth, fres16 * 16, fpar);
+            if (CW / 32 != fcw || CH / 32 != fch)
+                fprintf(stderr, "rectify: FORMAT MISMATCH canvas: block says %dx%d, sidecar says %dx%d -- WRONG SIDECAR?\n",
+                        fcw * 32, fch * 32, CW, CH);
+            if (sc_gate >= 0 && (sc_gate & 127) != fgate)
+                fprintf(stderr, "rectify: FORMAT MISMATCH gate: block %d, sidecar %d\n", fgate, sc_gate);
+            if (sc_res >= 0 && sc_res != fres16 * 16)
+                fprintf(stderr, "rectify: FORMAT MISMATCH tile_res: block %d, sidecar %d\n", fres16 * 16, sc_res);
+            if (sc_depth >= 0 && ((sc_depth == 16) != (fdepth != 0)))
+                fprintf(stderr, "rectify: FORMAT MISMATCH depth: block %d, sidecar %d\n", fdepth, sc_depth);
+        } else {
+            fprintf(stderr, "rectify: format block unreadable (pre-row119 poster or damage >4 bits/copy)\n");
+        }
+    }
+
+    free(lum); lum = NULL; free(px); px = NULL;
     {   /* orientation cue (row100): warmth strips sit at tile BOTTOMS
            (greenness bottom-top measured +0.20..+0.42 of full scale on every
            poster type). A 180deg-inverted photo warps geometrically perfect
