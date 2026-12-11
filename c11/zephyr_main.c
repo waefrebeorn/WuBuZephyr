@@ -814,9 +814,32 @@ static int do_gaad_shapes_encode(const char *in_wav, const char *out_png, Zephyr
            res1024: 16 s); reconcile TAIL-first so the head decay survives */
         int maxd = (T >= 1024) ? 16 : 8;
         gt_k = nlv; /* every leaf is written: no void cells */
-        if (gt_k * maxd < total_s) {
-            maxd = (total_s + gt_k - 1) / gt_k; /* cram bend: capacity first */
-            fprintf(stderr, "warning: golden-time cram bend maxd=%ds (CF>1.5)\n", maxd);
+        /* area-matched capacities (mixed-res): durations capped per leaf by
+           the resolution the leaf will actually encode at (1024:16s,
+           512:8s, 256:4s), not by the poster-level --res. Fixes the v3
+           cram tension (dur16 allocated to 512 tiles, tile0 lo 4.32dB). */
+        static int gt_cap[512];
+        if (mixed_res) {
+            int capsum = 0;
+            for (int i = 0; i < gt_k; ++i) {
+                long area = (long)lv[i].w * (long)lv[i].h;
+                int lr = area >= 512L * 512L ? 1024 : (area >= 256L * 256L ? 512 : 256);
+                if (lr > T) lr = T;
+                gt_cap[i] = lr >= 1024 ? 16 : (lr >= 512 ? 8 : 4);
+                capsum += gt_cap[i];
+            }
+            if (capsum < total_s) {
+                int bend = (total_s + gt_k - 1) / gt_k;
+                for (int i = 0; i < gt_k; ++i) if (gt_cap[i] < bend) gt_cap[i] = bend;
+                fprintf(stderr, "warning: golden-time cram bend (mixed-res caps raised)\n");
+            }
+        } else {
+            for (int i = 0; i < gt_k; ++i) gt_cap[i] = maxd;
+            if (gt_k * maxd < total_s) {
+                maxd = (total_s + gt_k - 1) / gt_k; /* cram bend: capacity first */
+                for (int i = 0; i < gt_k; ++i) gt_cap[i] = maxd;
+                fprintf(stderr, "warning: golden-time cram bend maxd=%ds (CF>1.5)\n", maxd);
+            }
         }
         double wsum = 0.0;
         for (int i = 0; i < gt_k; ++i) wsum += pow(0.618034, (double)i / 3.0);
@@ -824,7 +847,7 @@ static int do_gaad_shapes_encode(const char *in_wav, const char *out_png, Zephyr
         for (int i = 0; i < gt_k; ++i) {
             gt_dsec[i] = (int)((double)total_s * pow(0.618034, (double)i / 3.0) / wsum + 0.5);
             if (gt_dsec[i] < 1) gt_dsec[i] = 1;
-            if (gt_dsec[i] > maxd) gt_dsec[i] = maxd;
+            if (gt_dsec[i] > gt_cap[i]) gt_dsec[i] = gt_cap[i];
             sum += gt_dsec[i];
         }
         int guard = 0;
@@ -836,7 +859,8 @@ static int do_gaad_shapes_encode(const char *in_wav, const char *out_png, Zephyr
         }
         guard = 0;
         for (int i = 0; sum < total_s && guard++ < 100000; ++i)
-            if (gt_dsec[i % gt_k] < maxd) { gt_dsec[i % gt_k]++; sum++; }
+            if (gt_dsec[i % gt_k] < gt_cap[i % gt_k]) { gt_dsec[i % gt_k]++; sum++; }
+        guard = 0;
         for (int i = 0; sum < total_s && guard++ < 200000; ++i) { gt_dsec[i % gt_k]++; sum++; }
     }
     for (int i = 0; i < nlv; ++i) {
