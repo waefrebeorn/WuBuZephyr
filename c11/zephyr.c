@@ -803,6 +803,69 @@ static float viridis_invert(float r, float g, float b)
     }
     return (float)best_i / 256.0f;
 }
+/* row150: generic 17-anchor ramp (magma/inferno) sharing cividis_shape */
+static void zy_ramp17_rgb(const float T[17][3], float x, float *r, float *g, float *b)
+{
+    x = clampf(x, 0.0f, 1.0f) * 16.0f;
+    int i = (int)x; if (i > 15) i = 15;
+    float f = x - (float)i;
+    *r = T[i][0] + (T[i + 1][0] - T[i][0]) * f;
+    *g = T[i][1] + (T[i + 1][1] - T[i][1]) * f;
+    *b = T[i][2] + (T[i + 1][2] - T[i][2]) * f;
+}
+typedef void (*zy_ramp_fn)(float, float *, float *, float *);
+static float zy_ramp_invert(zy_ramp_fn fn, float r, float g, float b)
+{
+    static float LUT[4][257][3];
+    static int lut_which[4];
+    static zy_ramp_fn lut_fn[4];
+    int slot = -1;
+    for (int k = 0; k < 4; ++k) if (lut_fn[k] == fn) { slot = k; break; }
+    if (slot < 0) {
+        slot = 0;
+        for (int k = 0; k < 4; ++k) if (!lut_which[k]) { slot = k; break; }
+        lut_fn[slot] = fn; lut_which[slot] = 1;
+        for (int i = 0; i <= 256; ++i) fn((float)i / 256.0f, &LUT[slot][i][0], &LUT[slot][i][1], &LUT[slot][i][2]);
+    }
+    int best_i = 0; float best_d = 1e30f;
+    for (int i = 0; i <= 256; ++i) {
+        float dr = LUT[slot][i][0] - r, dg = LUT[slot][i][1] - g, db = LUT[slot][i][2] - b;
+        float d = dr * dr + dg * dg + db * db;
+        if (d < best_d) { best_d = d; best_i = i; }
+    }
+    int lo = best_i - 8 < 0 ? 0 : best_i - 8;
+    int hi = best_i + 8 > 256 ? 256 : best_i + 8;
+    for (int i = lo; i <= hi; ++i) {
+        float dr = LUT[slot][i][0] - r, dg = LUT[slot][i][1] - g, db = LUT[slot][i][2] - b;
+        float d = dr * dr + dg * dg + db * db;
+        if (d < best_d) { best_d = d; best_i = i; }
+    }
+    return (float)best_i / 256.0f;
+}
+static const float ZY_MAGMA[17][3] = {
+    {0.0000f, 0.0000f, 0.0157f}, {0.0392f, 0.0314f, 0.1333f},
+    {0.1137f, 0.0667f, 0.2784f}, {0.2118f, 0.0627f, 0.4196f},
+    {0.3176f, 0.0706f, 0.4863f}, {0.4157f, 0.1098f, 0.5059f},
+    {0.5137f, 0.1490f, 0.5059f}, {0.6118f, 0.1804f, 0.4980f},
+    {0.7176f, 0.2157f, 0.4745f}, {0.8118f, 0.2510f, 0.4392f},
+    {0.8980f, 0.3137f, 0.3922f}, {0.9569f, 0.4118f, 0.3608f},
+    {0.9843f, 0.5294f, 0.3804f}, {0.9961f, 0.6471f, 0.4431f},
+    {0.9961f, 0.7608f, 0.5294f}, {0.9922f, 0.8784f, 0.6314f},
+    {0.9882f, 0.9922f, 0.7490f},
+};
+static const float ZY_INFERNO[17][3] = {
+    {0.0000f, 0.0000f, 0.0157f}, {0.0431f, 0.0275f, 0.1412f},
+    {0.1294f, 0.0471f, 0.2902f}, {0.2392f, 0.0353f, 0.3961f},
+    {0.3412f, 0.0627f, 0.4314f}, {0.4431f, 0.0980f, 0.4314f},
+    {0.5412f, 0.1333f, 0.4157f}, {0.6392f, 0.1725f, 0.3804f},
+    {0.7373f, 0.2157f, 0.3294f}, {0.8157f, 0.2706f, 0.2706f},
+    {0.8902f, 0.3490f, 0.2000f}, {0.9451f, 0.4431f, 0.1216f},
+    {0.9765f, 0.5490f, 0.0392f}, {0.9882f, 0.6667f, 0.0588f},
+    {0.9765f, 0.7882f, 0.1961f}, {0.9490f, 0.9098f, 0.3961f},
+    {0.9882f, 1.0000f, 0.6431f},
+};
+static void magma_rgb(float x, float *r, float *g, float *b) { zy_ramp17_rgb(ZY_MAGMA, x, r, g, b); }
+static void inferno_rgb(float x, float *r, float *g, float *b) { zy_ramp17_rgb(ZY_INFERNO, x, r, g, b); }
 static float cividis_invert(float r, float g, float b)
 {
     static float LUT[257][3];
@@ -836,6 +899,7 @@ static float cividis_invert(float r, float g, float b)
    compact 8px below (basin blocks fit x<160, misc at block 20) */
 static int zy_hdr_bw(int res) { return res >= 512 ? 16 : (res >= 256 ? 8 : 4); }
 static int zy_hdr_misc_blk(int res) { return res >= 512 ? 30 : 20; }
+static int zy_hdr_misc2_blk(int res) { return res >= 512 ? 29 : 21; } /* row150: ramp flags (viridis/magma/inferno); vals[9] is a byte at depth8 so bits>=256 truncated (measured blk9=8) */
 
 /* v4 header: vals[5] is an index into this standard-rate table (the v2/v3
    sr/1000 rule truncated 44100 -> 44000: every non-48k decode played at the
@@ -862,7 +926,7 @@ static void header_write(uint16_t *rgb, int w, int nch, float maxv, const Zephyr
     vals[6] = (uint16_t)((p->n_fft / 256) * sc + 0.5f);
     vals[7] = (uint16_t)(p->duration_secs * sc + 0.5f);
     vals[8] = (uint16_t)(nbands * sc + 0.5f);
-    vals[9] = (uint16_t)(((p->legacy ? 1 : 0) | ((p->gate_mode & 16) ? 2 : 0) | ((p->gate_mode & 32) ? 8 : 0) | ((p->gate_mode & 64) ? 4 : 0) | ((p->gate_mode & 16384) ? 256 : 0) | ((p->gl_iters > 15 ? 15 : p->gl_iters) << 4)) * sc + 0.5f); /* row149: bit8 (256) = viridis */
+    vals[9] = (uint16_t)(((p->legacy ? 1 : 0) | ((p->gate_mode & 16) ? 2 : 0) | ((p->gate_mode & 32) ? 8 : 0) | ((p->gate_mode & 64) ? 4 : 0) | ((p->gl_iters > 15 ? 15 : p->gl_iters) << 4)) * sc + 0.5f); /* row150: ramp bits moved to misc2 block (byte overflow) */
     vals[10] = (uint16_t)(((p->depth == 16 ? 1 : 0) | (p->pred ? 2 : 0) |
                            ((p->alpha_mode & 1) ? 4 : 0) | (p->channels >= 4 ? 8 : 0) |
                            ((p->gate_mode & 1) ? 16 : 0) | ((p->gate_mode & 2) ? 32 : 0) |
@@ -891,6 +955,14 @@ static void header_write(uint16_t *rgb, int w, int nch, float maxv, const Zephyr
                 uint16_t mv = (uint16_t)(miscv * sc + 0.5f);
                 px[0] = px[1] = px[2] = mv;
             }
+        int m2blk = zy_hdr_misc2_blk(w) * hbw;
+        for (int yy = 0; yy < ZY_HEADER_H; ++yy)
+            for (int xx = 0; xx < hbw; ++xx) {
+                uint16_t *px = rgb + ((size_t)yy * w + m2blk + xx) * (size_t)nch;
+                int miscv2 = ((p->gate_mode & 16384) ? 1 : 0) | ((p->gate_mode & 32768) ? 2 : 0) | ((p->gate_mode & 65536) ? 4 : 0);
+                uint16_t mv2 = (uint16_t)(miscv2 * sc + 0.5f);
+                px[0] = px[1] = px[2] = mv2;
+            }
     }
 }
 
@@ -909,7 +981,7 @@ static int header_read(const uint16_t *rgb, int w, int nch, float maxv, ZephyrPa
         vals[blk] = (uint16_t)(sum / (ZY_HEADER_H * hbw) / sc + 0.5f);
     }
     if (vals[0] != 'Z' || vals[1] != 'H' || (vals[2] != 2 && vals[2] != 3 && vals[2] != 4)) return 0;
-    int misc31 = 0;
+    int misc31 = 0, misc32 = 0;
     if (w >= 128) {
         float sum = 0.0f;
         int mblk = zy_hdr_misc_blk(w) * hbw;
@@ -917,6 +989,12 @@ static int header_read(const uint16_t *rgb, int w, int nch, float maxv, ZephyrPa
             for (int xx = 0; xx < hbw; ++xx)
                 sum += (float)rgb[((size_t)yy * w + mblk + xx) * (size_t)nch];
         misc31 = (int)(sum / (ZY_HEADER_H * hbw) / sc + 0.5f); /* bit7=bc128 bit6=yc256 bit5=blk8-512 */
+        float sum2 = 0.0f;
+        int m2blk = zy_hdr_misc2_blk(w) * hbw;
+        for (int yy = 0; yy < ZY_HEADER_H; ++yy)
+            for (int xx = 0; xx < hbw; ++xx)
+                sum2 += (float)rgb[((size_t)yy * w + m2blk + xx) * (size_t)nch];
+        misc32 = (int)(sum2 / (ZY_HEADER_H * hbw) / sc + 0.5f); /* row150: bit0=viridis bit1=magma bit2=inferno */
     }
     int nb2 = (vals[2] >= 3) ? 11 : 10;
     for (int blk = 3; blk < nb2; ++blk) {
@@ -938,7 +1016,7 @@ static int header_read(const uint16_t *rgb, int w, int nch, float maxv, ZephyrPa
         p->pred = (f2 & 2) ? 1 : 0;
         p->alpha_mode = (f2 & 4) ? 1 : 0;
         p->channels = (f2 & 8) ? 4 : 3;
-        p->gate_mode = ((f2 & 16) ? 1 : 0) | ((f2 & 32) ? 2 : 0) | ((f2 & 64) ? 4 : 0) | ((f2 & 128) ? 8 : 0) | ((vals[9] & 2) ? 16 : 0) | ((vals[9] & 8) ? 32 : 0) | ((vals[9] & 4) ? 64 : 0) | ((misc31 & 128) ? 128 : 0) | ((misc31 & 64) ? 256 : 0) | ((misc31 & 32) ? 512 : 0) | ((misc31 & 4) ? 1024 : 0) | ((misc31 & 16) ? 2048 : 0) | ((misc31 & 2) ? 4096 : 0) | ((misc31 & 8) ? 8192 : 0) | ((vals[9] & 256) ? 16384 : 0);
+        p->gate_mode = ((f2 & 16) ? 1 : 0) | ((f2 & 32) ? 2 : 0) | ((f2 & 64) ? 4 : 0) | ((f2 & 128) ? 8 : 0) | ((vals[9] & 2) ? 16 : 0) | ((vals[9] & 8) ? 32 : 0) | ((vals[9] & 4) ? 64 : 0) | ((misc31 & 128) ? 128 : 0) | ((misc31 & 64) ? 256 : 0) | ((misc31 & 32) ? 512 : 0) | ((misc31 & 4) ? 1024 : 0) | ((misc31 & 16) ? 2048 : 0) | ((misc31 & 2) ? 4096 : 0) | ((misc31 & 8) ? 8192 : 0) | ((misc32 & 1) ? 16384 : 0) | ((misc32 & 2) ? 32768 : 0) | ((misc32 & 4) ? 65536 : 0);
     }
     return 1;
 }
@@ -984,6 +1062,7 @@ static int encode_core(const ZephyrParams *p_in, const float *samples, size_t n,
     ZephyrParams p = *p_in;
     if (p.legacy) { p.depth = 8; p.channels = 3; p.pred = 0; p.alpha_mode = 0; p.gate_mode = 0; }
     if (p.depth != 16) p.depth = 8;
+    if ((p.gate_mode & (32 | 2048 | 8192 | 16384 | 32768 | 65536)) && p.channels < 4) p.channels = 4; /* row150: ramp implies thermal RGBA BEFORE nch is derived (was: bit32 added at line ~1105 but nch already 3 -> --gate 16384 silently encoded phasor pack pixel-identical to plasma) */
     /* row126: FFT must be power-of-two >= 256 (header stores n_fft/256;
        radix-2 table needs pow2). Silent rc=-1 measured for --fft 768 --
        fail loud instead. */
@@ -1042,6 +1121,8 @@ static int encode_core(const ZephyrParams *p_in, const float *samples, size_t n,
     if (p.gate_mode & 2048) p.gate_mode |= 32; /* cividis implies thermal RGBA */
     if (p.gate_mode & 8192) p.gate_mode |= 32; /* oklab-plasma implies thermal RGBA */
     if (p.gate_mode & 16384) p.gate_mode |= 32; /* viridis implies thermal RGBA */
+    if (p.gate_mode & 32768) p.gate_mode |= 32; /* magma implies thermal RGBA */
+    if (p.gate_mode & 65536) p.gate_mode |= 32; /* inferno implies thermal RGBA */
     float basin_win = (p.gate_mode & 1024) ? 50.0f : 100.0f;
     for (int k = 0; k < nb; ++k) {
         int y0, y1, b0, b1;
@@ -1203,6 +1284,8 @@ static int encode_core(const ZephyrParams *p_in, const float *samples, size_t n,
                         float tr, tg, tb;
                         if (p.gate_mode & 8192) plasma_oklab_rgb(dbn, &tr, &tg, &tb);
                         else if (p.gate_mode & 16384) viridis_rgb(dbn, &tr, &tg, &tb);
+                        else if (p.gate_mode & 32768) magma_rgb(dbn, &tr, &tg, &tb);
+                        else if (p.gate_mode & 65536) inferno_rgb(dbn, &tr, &tg, &tb);
                         else if (p.gate_mode & 2048) cividis_rgb(dbn, &tr, &tg, &tb);
                         else plasma_rgb(dbn, &tr, &tg, &tb);
                         px[0] = (uint16_t)(tr * maxv + 0.5f);
@@ -1796,6 +1879,10 @@ static int decode_core(const ZephyrParams *p_in, const uint16_t *rgb, float *sam
                     if ((p.gate_mode & 32) && imgp3) {
                         dbn = (p.gate_mode & 8192)
                             ? plasma_oklab_invert(imgp[0][ii], imgp[1][ii], imgp[2][ii])
+                            : (p.gate_mode & 32768)
+                            ? zy_ramp_invert(magma_rgb, imgp[0][ii], imgp[1][ii], imgp[2][ii])
+                            : (p.gate_mode & 65536)
+                            ? zy_ramp_invert(inferno_rgb, imgp[0][ii], imgp[1][ii], imgp[2][ii])
                             : (p.gate_mode & 16384)
                             ? viridis_invert(imgp[0][ii], imgp[1][ii], imgp[2][ii])
                             : (p.gate_mode & 2048)
