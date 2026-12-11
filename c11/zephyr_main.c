@@ -2031,6 +2031,25 @@ hull_done:;
             fprintf(stderr, "rectify: label rotation normalized (rot %d, aspect %.3f vs poster %.3f, dy %.0f)\n", bestrot, rot_score[bestrot], pc_ratio, bestdy);
         }
     }
+    {   /* snap-verify every corner: a glare-washed corner can win its
+           quadrant with a content impostor that still passes loose quad
+           validation (measured: generated harshFB TR pick 297px off, all
+           validation green). Re-detection (relaxed thr, both-axes pattern
+           agreement) searches +-700px around each settled pick; a strong
+           snap far from the pick replaces it. Intact corners snap to
+           themselves (dist ~0, no-op). */
+        for (int q4 = 0; q4 < 4; ++q4) {
+            double sx4, sy4;
+            if (zy_redetect(lum, pw, ph, fp[q4][0], fp[q4][1], 700, &sx4, &sy4)) {
+                double dd = hypot(sx4 - fp[q4][0], sy4 - fp[q4][1]);
+                if (dd > 80) {
+                    fprintf(stderr, "rectify: corner %d snap-verify (%.0f,%.0f) -> (%.0f,%.0f) dist %.0f\n",
+                            q4, fp[q4][0], fp[q4][1], sx4, sy4, dd);
+                    fp[q4][0] = sx4; fp[q4][1] = sy4;
+                }
+            }
+        }
+    }
     /* cross-check refinement (ZXing): vertical scan fixes y, then a
        horizontal re-scan at the new y fixes x; two passes */
     for (int q3 = 0; q3 < 4; ++q3) {
