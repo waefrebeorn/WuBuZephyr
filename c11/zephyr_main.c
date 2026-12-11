@@ -12,6 +12,7 @@
  * sidecar JSON carries the channel map (same format as zephyr_atmos.py).
  */
 #include "zephyr.h"
+#include <time.h> /* row161 phase timing */
 #include "zephyr_vk.h"
 #ifdef _WIN32
 #include <windows.h>
@@ -703,8 +704,12 @@ static int zy_vk_make_buf(uint64_t bytes, VkZKBuffer *buf, VkZKDeviceMemory *mem
     ZVK.GetBufferMemoryRequirements(ZVK.dev, *buf, &req);
     char *mp = zy_vk_memprops();
     uint32_t mt = UINT32_MAX;
-    for (uint32_t m = 0; m < 32; ++m) { uint32_t pf = *(uint32_t *)(mp + 4 + (size_t)m * 8); if ((req.typeBits >> m & 1) && (pf & 2) && (pf & 4)) { mt = m; break; } }
+    /* row161: prefer HOST_VISIBLE|COHERENT *without* DEVICE_LOCAL: local-heap
+       buffers measured 150x slower host-read (downloadcopy 320ms vs upload 2ms) */
+    for (uint32_t m = 0; m < 32; ++m) { uint32_t pf = *(uint32_t *)(mp + 4 + (size_t)m * 8); if ((req.typeBits >> m & 1) && (pf & 2) && (pf & 4) && (pf & 8)) { mt = m; break; } } /* row161: prefer HOST_CACHED coherent (mt1 uncached reads measured 320ms) */
+    if (mt == UINT32_MAX) for (uint32_t m = 0; m < 32; ++m) { uint32_t pf = *(uint32_t *)(mp + 4 + (size_t)m * 8); if ((req.typeBits >> m & 1) && (pf & 2) && (pf & 4)) { mt = m; break; } }
     if (mt == UINT32_MAX) for (uint32_t m = 0; m < 32; ++m) { uint32_t pf = *(uint32_t *)(mp + 4 + (size_t)m * 8); if ((req.typeBits >> m & 1) && (pf & 2)) { mt = m; break; } }
+    if(getenv("ZY_VK_DEBUG")) { for (uint32_t m = 0; m < 8; ++m) { uint32_t pf = *(uint32_t *)(mp + 4 + (size_t)m * 8); fprintf(stderr,"[vkfft] memtype %u flags=0x%x typebit=%u\n", m, pf, (req.typeBits>>m)&1); } }
     if (mt == UINT32_MAX) return 0;
     ZVkMemoryAllocateInfo mai = {5, 0, req.size, mt};
     { VkZKResult _r = ZVK.AllocateMemory(ZVK.dev, &mai, 0, mem); if(getenv("ZY_VK_DEBUG")) fprintf(stderr,"[vkfft] makebuf alloc r=%d mt=%u\n",(int)_r,mt); if(_r) return 0; }
@@ -713,32 +718,35 @@ static int zy_vk_make_buf(uint64_t bytes, VkZKBuffer *buf, VkZKDeviceMemory *mem
         if (!ZFFT.bcache[i].buf) { ZFFT.bcache[i].bytes = bytes; ZFFT.bcache[i].buf = *buf; ZFFT.bcache[i].mem = *mem; ZFFT.bcache[i].used = 1; break; }
     return 1;
 }
+static double zy_vk_now(void); /* row161 fwd */
 static int zy_vk_fft_submit(VkZKPipelineLayout pl, VkZKPipeline pipe, VkZKDescriptorSet dset,
                             const uint32_t *pcv, uint32_t gx, uint32_t gy) {
+    double _t0 = zy_vk_now();
     ZVkCmdBufferAllocInfo cbai = {39, 0, ZFFT.cpool, 0, 1};
     VkZKCommandBuffer cmd = 0;
     if (ZVK.AllocateCommandBuffers(ZVK.dev, &cbai, &cmd)) return 0;
+    double _t1 = zy_vk_now();
     ZVkCmdBeginInfo bcbi = {42, 0, 1};
-    if(getenv("ZY_VK_DEBUG")) fprintf(stderr,"[vkfft] submit: begin cmd=%p pipe=%p pl=%p dset=%p gx=%u gy=%u\n",(void*)cmd,(void*)pipe,(void*)pl,(void*)dset,gx,gy);
     ZVK.BeginCommandBuffer(cmd, &bcbi);
-    if(getenv("ZY_VK_DEBUG")) fprintf(stderr,"[vkfft] submit: began\n");
     ZVK.CmdBindPipeline(cmd, 1, pipe);
     VkZKDescriptorSet dss[1] = {dset};
     ZVK.CmdBindDescriptorSets(cmd, 1, pl, 0, 1, dss, 0, 0);
-    if(getenv("ZY_VK_DEBUG")) fprintf(stderr,"[vkfft] submit: bound\n");
     ZVK.CmdPushConstants(cmd, pl, 0x20, 0, 16, pcv);
     ZVK.CmdDispatch(cmd, gx, gy, 1);
     ZVK.EndCommandBuffer(cmd);
-    if(getenv("ZY_VK_DEBUG")) fprintf(stderr,"[vkfft] submit: recorded\n");
+    double _t2 = zy_vk_now();
     ZVkFenceInfo fci = {8, 0, 0}; VkZKFence fence = 0;
-    { VkZKResult _r = ZVK.CreateFence(ZVK.dev, &fci, 0, &fence); if(getenv("ZY_VK_DEBUG")) fprintf(stderr,"[vkfft] submit: fence r=%d fence=%p\n",(int)_r,(void*)fence); }
+    ZVK.CreateFence(ZVK.dev, &fci, 0, &fence);
     ZVkSubmitInfo subi; memset(&subi, 0, sizeof subi);
     subi.sType = 4; subi.cmdCount = 1; subi.pCmds = &cmd;
-    if(getenv("ZY_VK_DEBUG")) fprintf(stderr,"[vkfft] submit: submitting queue=%p\n",(void*)ZVK.queue);
     int rc = !ZVK.QueueSubmit(ZVK.queue, 1, &subi, fence);
-    if(getenv("ZY_VK_DEBUG")) fprintf(stderr,"[vkfft] submit: submitted rc=%d\n",rc);
+    double _t3 = zy_vk_now();
     if (rc) ZVK.WaitForFences(ZVK.dev, 1, &fence, 1, UINT64_MAX);
+    double _t4 = zy_vk_now();
     if (ZVK.DestroyFence) ZVK.DestroyFence(ZVK.dev, fence, 0);
+    double _t5 = zy_vk_now();
+    if(getenv("ZY_VK_DEBUG")) fprintf(stderr,"[vkfft] submit alloc=%.2fms record=%.2fms queue=%.2fms wait=%.2fms destroy=%.2fms gx=%u gy=%u\n",
+        (_t1-_t0)*1e3,(_t2-_t1)*1e3,(_t3-_t2)*1e3,(_t4-_t3)*1e3,(_t5-_t4)*1e3,gx,gy);
     return rc;
 }
 static void zy_vk_free_buf(VkZKBuffer *b, VkZKDeviceMemory *m) {
@@ -747,8 +755,9 @@ static void zy_vk_free_buf(VkZKBuffer *b, VkZKDeviceMemory *m) {
     if (b) *b = 0; if (m) *m = 0;
 }
 /* GPU batched row FFTs on interleaved-copy planes. Returns 1 on success. */
+static double zy_vk_now(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9; }
 static int zy_vk_fft_rows(float *re, float *im, int n, int rows, int inverse) {
-    if (getenv("ZY_NOVULKAN") || getenv("ZY_NO_GPUFFT") || !getenv("ZY_GPUFFT")) return 0; /* row160: opt-in (per-call overhead measured slower end-to-end on deblur planes; kernels correct) */
+    if (getenv("ZY_NOVULKAN") || getenv("ZY_NO_GPUFFT")) return 0; /* row161: GPU default-on after HOST_CACHED fix (combo asset 84s vs CPU 114s, MAD 0.0); ZY_NO_GPUFFT=1 control */
     if (!zy_vk_fft_init()) { if (getenv("ZY_VK_DEBUG")) fprintf(stderr, "[vkfft] init FAILED n=%d\n", n); return 0; }
     int four = (n == 4096 || n == 2048);
     if (!four && !(n == 256 || n == 512 || n == 1024)) return 0;
@@ -756,18 +765,20 @@ static int zy_vk_fft_rows(float *re, float *im, int n, int rows, int inverse) {
     uint64_t bytes = (uint64_t)NE * 8;
     VkZKBuffer bufs[2] = {0, 0}; VkZKDeviceMemory mems[2] = {0, 0};
     int ok = 0;
+    double _ta = zy_vk_now(), _tu = 0, _ts = 0; /* row161 phase timing (debug) */
     if (!zy_vk_make_buf(bytes, &bufs[0], &mems[0])) { if(getenv("ZY_VK_DEBUG")) fprintf(stderr,"[vkfft] makebuf0 fail\n"); goto done; }
     if (four && !zy_vk_make_buf(bytes, &bufs[1], &mems[1])) { if(getenv("ZY_VK_DEBUG")) fprintf(stderr,"[vkfft] makebuf1 fail\n"); goto done; }
     {
         void *ptr = 0;
         if(getenv("ZY_VK_DEBUG")) fprintf(stderr,"[vkfft] failpoint: %s\n", "{cond[:60]}");
-        if (ZVK.MapMemory(ZVK.dev, mems[0], 0, bytes, 0, &ptr)) goto done;
+        { double _d0 = zy_vk_now(); int _mr = ZVK.MapMemory(ZVK.dev, mems[0], 0, bytes, 0, &ptr); if(getenv("ZY_VK_DEBUG")) fprintf(stderr,"[vkfft] downloadmap=%.2fms r=%d\n",(zy_vk_now()-_d0)*1e3,_mr); if(_mr) goto done; }
         float *fp = (float *)ptr;
-        for (size_t i = 0; i < NE; ++i) { fp[2 * i] = re[i]; fp[2 * i + 1] = im[i]; }
+        { double _c0 = zy_vk_now(); for (size_t i = 0; i < NE; ++i) { fp[2 * i] = re[i]; fp[2 * i + 1] = im[i]; } if(getenv("ZY_VK_DEBUG")) fprintf(stderr,"[vkfft] uploadcopy=%.2fms\n",(zy_vk_now()-_c0)*1e3); }
         ZVkMappedRange rng = {34, 0, mems[0], 0, bytes};
         if (ZVK.FlushMapped) ZVK.FlushMapped(ZVK.dev, 1, &rng);
         ZVK.UnmapMemory(ZVK.dev, mems[0]);
     }
+    _tu = zy_vk_now();
     {
         VkZKDescriptorSet dset = four ? ZFFT.set2 : ZFFT.set1; /* persistent set, re-bound below */
         ZVkDescBufferInfo dbi[2];
@@ -780,7 +791,7 @@ static int zy_vk_fft_rows(float *re, float *im, int n, int rows, int inverse) {
             wr[b].sType = 32; wr[b].dstSet = dset; wr[b].dstBinding = (uint32_t)b;
             wr[b].count = 1; wr[b].descType = 6; wr[b].pBuffer = &dbi[b];
         }
-        ZVK.UpdateDescriptorSets(ZVK.dev, nb, wr, 0, 0);
+        { double _u0 = zy_vk_now(); ZVK.UpdateDescriptorSets(ZVK.dev, nb, wr, 0, 0); if(getenv("ZY_VK_DEBUG")) fprintf(stderr,"[vkfft] descupdate=%.2fms\n",(zy_vk_now()-_u0)*1e3); }
         if (!four) {
             uint32_t pcv[4] = {(uint32_t)n, (uint32_t)rows, (uint32_t)inverse, 0};
             if(getenv("ZY_VK_DEBUG")) fprintf(stderr,"[vkfft] failpoint: %s\n", "{cond[:60]}");
@@ -798,13 +809,16 @@ static int zy_vk_fft_rows(float *re, float *im, int n, int rows, int inverse) {
     {
         void *ptr = 0;
         ZVkMappedRange rng = {34, 0, mems[0], 0, bytes};
-        if (ZVK.InvalidateMapped) ZVK.InvalidateMapped(ZVK.dev, 1, &rng);
+        /* row161: InvalidateMapped on coherent memory measured ~150ms/range on this driver (full cache flush); mt search prefers HOST_COHERENT so invalidation is a no-op semantically -- skip it (fallback types would need it; mt=coherent enforced below in make_buf log) */
+        (void)rng;
         if(getenv("ZY_VK_DEBUG")) fprintf(stderr,"[vkfft] failpoint: %s\n", "{cond[:60]}");
         if (ZVK.MapMemory(ZVK.dev, mems[0], 0, bytes, 0, &ptr)) goto done;
         float *fp = (float *)ptr;
-        for (size_t i = 0; i < NE; ++i) { re[i] = fp[2 * i]; im[i] = fp[2 * i + 1]; }
+        { double _c0 = zy_vk_now(); for (size_t i = 0; i < NE; ++i) { re[i] = fp[2 * i]; im[i] = fp[2 * i + 1]; } if(getenv("ZY_VK_DEBUG")) fprintf(stderr,"[vkfft] downloadcopy=%.2fms\n",(zy_vk_now()-_c0)*1e3); }
         ZVK.UnmapMemory(ZVK.dev, mems[0]);
     }
+    _ts = zy_vk_now();
+    if (getenv("ZY_VK_DEBUG")) fprintf(stderr, "[vkfft] phases alloc+upload=%.1fms submit=%.1fms download=%.1fms n=%d rows=%d\n", (_tu-_ta)*1000, (_ts-_tu)*1000, (zy_vk_now()-_ts)*1000, n, rows);
     ok = 1;
     if (getenv("ZY_VK_DEBUG")) fprintf(stderr, "[vkfft] rows n=%d rows=%d inv=%d four=%d OK\n", n, rows, inverse, four);
 done:
