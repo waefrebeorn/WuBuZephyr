@@ -1815,6 +1815,45 @@ static int zy_scan_strong(const float *lum, int W, int H, float thr) {
 }
 
 
+/* row138: 3x3 median prefilter (salt-and-pepper impulse noise).
+   Failure-path retry sibling of the deblur search: SP noise fragments
+   finder run profiles (measured sim1+2% SP: audit abstains, deblur
+   candidates all rejected). Median restores runs almost exactly. */
+static void zy_median3_plane(const float *src, float *dst, int W, int H) {
+    for (int y = 0; y < H; ++y) {
+        int y0 = y > 0 ? y - 1 : y, y1 = y + 1 < H ? y + 1 : y;
+        for (int x = 0; x < W; ++x) {
+            int x0 = x > 0 ? x - 1 : x, x1 = x + 1 < W ? x + 1 : x;
+            float v[9]; int n = 0;
+            for (int yy = y0; yy <= y1; ++yy) for (int xx = x0; xx <= x1; ++xx) v[n++] = src[(size_t)yy * W + xx];
+            for (int i = 1; i < n; ++i) { float t = v[i]; int j = i - 1; while (j >= 0 && v[j] > t) { v[j+1] = v[j]; j--; } v[j+1] = t; }
+            dst[(size_t)y * W + x] = v[n / 2];
+        }
+    }
+}
+static float zy_median_apply(float *lum, const float *lum_orig, uint16_t *px, int pw, int ph, int pnch, float maxv) {
+    float *tmp = malloc(sizeof(float) * (size_t)pw * ph);
+    if (!tmp) return 0.5f;
+    zy_median3_plane(lum_orig, lum, pw, ph);
+    float *pl = malloc(sizeof(float) * (size_t)pw * ph);
+    if (pl) {
+        for (int cc = 0; cc < pnch; ++cc) {
+            for (size_t i = 0; i < (size_t)pw * ph; ++i) pl[i] = px[i * pnch + cc] / maxv;
+            zy_median3_plane(pl, tmp, pw, ph);
+            for (size_t i = 0; i < (size_t)pw * ph; ++i) {
+                float v = tmp[i] * maxv; if (v < 0) v = 0; if (v > maxv) v = maxv;
+                px[i * pnch + cc] = (uint16_t)(v + 0.5f);
+            }
+        }
+        free(pl);
+    }
+    free(tmp);
+    unsigned h2[256]; memset(h2, 0, sizeof h2);
+    for (size_t i = 0; i < (size_t)pw * ph; ++i) { int b = (int)(lum[i] * 255.0f); if (b > 255) b = 255; if (b < 0) b = 0; h2[b]++; }
+    unsigned acc3 = 0, tt = (unsigned)pw * ph, t53 = tt / 20, t603 = tt * 3 / 5; int p53 = 0, p603 = 255, seen3 = 0;
+    for (int b = 0; b < 256; ++b) { acc3 += h2[b]; if (!seen3 && acc3 >= t53) { p53 = b; seen3 = 1; } if (acc3 >= t603) { p603 = b; break; } }
+    return ((p53 + p603) * 0.5f) / 255.0f;
+}
 /* row129 stage 1: coarse (L,ang) grid on lum, ranked by strong-cluster
    count; fills diverse top cells. Returns count (0 = none plausible). */
 static int zy_deblur_stage1(const float *lum, int pw, int ph, unsigned total,
@@ -1984,7 +2023,7 @@ static int do_rectify(const char *photo_path, const char *out_png, const char *s
     int scan_attempt = 0;
     float thr_primary = thr;
     /* row129 deblur search state (failure-path only) */
-    int deblur_try = 0, deblur_nbest = 0;
+    int deblur_try = 0, deblur_nbest = 0, median_tried = 0;
     int deblur_L[8], deblur_A[8];
     float *lum_orig = NULL;
 retry_scan:;
@@ -2811,6 +2850,19 @@ hull_done:;
                 /* row129 trigger 2: settled-but-wrong quad (motion blur):
                    audit abstained with a poor total -> deblur search and
                    retry the whole pipeline on the deblurred image. */
+                if (!getenv("ZY_RECTIFY_NOMEDIAN") && !median_tried && !lum_orig) {
+                    /* row138: salt-and-pepper may be the cause -- cheap median retry first */
+                    lum_orig = malloc(sizeof(float) * (size_t)pw * ph);
+                    if (lum_orig) {
+                        memcpy(lum_orig, lum, sizeof(float) * (size_t)pw * ph);
+                        fprintf(stderr, "rectify: audit abstained; median-prefilter retry (impulse noise?)\n");
+                        median_tried = 1;
+                        thr = zy_median_apply(lum, lum_orig, px, pw, ph, pnch, maxv);
+                        thr_primary = thr; scan_attempt = 0;
+                        free(cls); cls = NULL;
+                        goto retry_scan;
+                    }
+                }
                 if (!getenv("ZY_RECTIFY_NODEBLUR") && totN < 2.0 && deblur_try == 0 && !lum_orig) {
                     fprintf(stderr, "rectify: settled quad rejected (audit total %.2f); motion-deblur search...\n", totN);
                     deblur_nbest = zy_deblur_stage1(lum, pw, ph, total, deblur_L, deblur_A);
@@ -2847,6 +2899,11 @@ hull_done:;
        exhaustion fell through and warped the last garbage quad --
        measured on nc-poster L13/L21/L33 where NODEBLUR fails loud.) */
     if (lum_orig && !quad_ok) {
+        if (deblur_nbest == 0 && deblur_try == 0 && !getenv("ZY_RECTIFY_NODEBLUR")) {
+            /* row138: median retry rejected; now run the deblur stage-1 search */
+            fprintf(stderr, "rectify: median retry rejected; motion-deblur search...\n");
+            deblur_nbest = zy_deblur_stage1(lum_orig, pw, ph, total, deblur_L, deblur_A);
+        }
         if (deblur_try < deblur_nbest) {
             int L = deblur_L[deblur_try], A2 = deblur_A[deblur_try];
             fprintf(stderr, "rectify: deblur retry %d/%d with L=%d ang=%d (prev rejected)\n", deblur_try + 1, deblur_nbest, L, A2);
