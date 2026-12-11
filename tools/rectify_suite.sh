@@ -20,7 +20,7 @@ check() { # name tol
   name=$1; tol=$2
   photo="$A/$name.png"
   case "$name" in
-    sim1|rot38-hull|rot215-hull) side="$A/posterA.png.shapes.json" ;;
+    sim1|hardsim|rot38-hull|rot215-hull|scen_gradient|scen_motion|scen_occlude|scen_curve|scen_lowlight|scen_glare) side="$A/posterA.png.shapes.json" ;;
     *) side="$A/posterB.png.shapes.json" ;;
   esac
   case "$name" in
@@ -47,6 +47,30 @@ print('ok')
   checks=$((checks+1))
   if [ "$ok" = ok ]; then echo "PASS $name"; else echo "FAIL $name: got [$got] (tol $tol)"; fails=$((fails+1)); fi
 }
+check_xfail() { # name tol -- known-limit tracker: XPASS counts as FAIL (promote it)
+  name=$1; tol=$2
+  photo="$A/$name.png"
+  case "$name" in
+    sim1|hardsim|rot38-hull|rot215-hull|scen_gradient|scen_motion|scen_occlude|scen_curve|scen_lowlight|scen_glare) side="$A/posterA.png.shapes.json" ;;
+    *) side="$A/posterB.png.shapes.json" ;;
+  esac
+  [ -f "$photo" ] || return 0
+  out=$("$BIN" rectify "$photo" /tmp/suite_rect.png "$side" 2>&1)
+  got=$(printf '%s' "$out" | grep 'finders TL' | sed 's/.*finders //')
+  ok=$(PYTHONPATH=/opt/data/shitpost-box/pylibs python3 -c "
+import sys, re, json
+name, got, tol = sys.argv[1], sys.argv[2], int(sys.argv[3])
+exp = json.load(open(sys.argv[4]))[name]
+pts = [p.strip('()') for p in re.findall(r'\(\d+,\d+\)', got)]
+if len(pts) != 4: sys.exit(1)
+for g, e in zip(pts, exp):
+    gx, gy = map(int, g.split(','))
+    if abs(gx - e[0]) > tol or abs(gy - e[1]) > tol: sys.exit(1)
+print('ok')
+" "$name" "$got" "$tol" "$A/coords.json" 2>/dev/null)
+  checks=$((checks+1))
+  if [ "$ok" = ok ]; then echo "XPASS $name (known limit fixed -- promote to check)"; fails=$((fails+1)); else echo "XFAIL $name (known limit, tracked)"; fi
+}
 check sim1 8
 check harshFB-glare 10
 check harshFA-rot 10
@@ -54,6 +78,13 @@ check twofinder 12
 check rot38-hull 12
 check rot215-hull 12
 check skew 12
+check_xfail hardsim 30
+check scen_occlude 10
+check scen_curve 12
+check scen_lowlight 10
+check scen_glare 12
+check_xfail scen_gradient 10
+check_xfail scen_motion 16
 echo "SUITE checks=$checks fails=$fails"
 if [ "$checks" -eq 0 ]; then echo "SUITE ERROR: no sims found (false-green guard)"; exit 2; fi
 exit $fails

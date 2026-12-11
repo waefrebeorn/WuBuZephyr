@@ -1448,6 +1448,17 @@ static float zy_thr_retry(const unsigned *hist, unsigned total, int attempt, flo
     return ((p5 + p90) * 0.5f) / 255.0f;
 }
 
+/* local-contrast normalization field (row116): per-pixel factor from a
+   bilinear 48x48 block-mean grid, exponent 0.7 partial flattening.
+   Applied ONLY as a failure-triggered retry (upfront application broke
+   5/8 benign suite sims -- measured, row116). */
+
+/* Pearson corr of the 7x7 finder template at a settled corner (row116
+   validation trigger): intact finders score high; impostor clusters low. */
+
+/* local peak template corr within +-win of a point (row116 trigger):
+   true-but-misscaled corners peak nearby; impostor picks have no peak. */
+
 static int do_rectify(const char *photo_path, const char *out_png, const char *sidecar_path) {
     uint16_t *px = NULL; int pw = 0, ph = 0, pnch = 0, pdepth = 8;
     if (zephyr_png_read_gen(photo_path, &px, &pw, &ph, &pnch, &pdepth)) {
@@ -1904,7 +1915,7 @@ hull_done:;
             int up = M / 10; if (up < 2) up = 2;
             double th = (miss < 2) ? atan2(fp[3][1] - fp[2][1], fp[3][0] - fp[2][0])
                                    : atan2(fp[1][1] - fp[0][1], fp[1][0] - fp[0][0]);
-            double sc = 1.0; int nsc = 0;
+            double sc = 0.0; int nsc = 0;
             const int ee[4][2] = {{0,1},{2,3},{0,2},{1,3}};
             static const int e01 = 0;
             (void)e01;

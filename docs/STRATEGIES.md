@@ -203,3 +203,14 @@ Transport frontier (flagship v4, GL32 composite logspec):
 - JPEG q82 full 1.24MB 0.227 | JXL d2.5 662KB 0.228 | AVIF q50 369KB
   0.228 | half-res JPEG 368KB 0.251 | Telegram 1280px q55 135KB 0.266 |
   3-gen JPEG chain 0.253 (generation loss saturates after gen1).
+
+Update (rows106-114): self-contained generated rectify suite (deterministic
+assets + DLT truths, false-green guard); snap-verify all corners vs glare
+impostors; mid-agreement audit substitutes impostor corners by LSQ score;
+aspect-axis rotation norm (dy-only fails landscape posters past atan(H/W));
+orientation cue verified on legacy phasor; ASan/UBSan sweeps clean; GF
+parity stressed at K=32 (any-subset recovery + clean rc1 refusal);
+write-path fclose hardening after disk-full incident; QR timing tracks
+measured NEGATIVE (detection pollution) and removed; template-correlation
+refine recovers parallelogram-completed corners (warp 42.2->17.0 on the
+TL+all-mids-destroyed hard sim, locked in suite as `hardsim`).

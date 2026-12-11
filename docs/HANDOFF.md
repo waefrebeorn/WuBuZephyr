@@ -1,0 +1,108 @@
+# HANDOFF — Zephyr work moves to the laptop agent (2026-12-11)
+
+You are taking over **WuBuZephyr**: a C11 audio↔image codec. Audio is encoded
+as spectrogram tiles (exact STFT map, Griffin-Lim decode) inside GAAD poster
+canvases, with many redundant recovery layers so the same audio survives
+phones, printers, chat-app recompression (JPEG/WebP/JXL/AVIF), and simulated
+phone photos (`rectify`: QR-finder homography + recovery ladder). Fidelity
+tiers range from exact per-tile files (waveform-exact) through GF(256) parity
+repair to JPEG-survivable grey spectral posters. Full measured record:
+`docs/CATALOG.md` (rows 1–116, every claim has a measurement).
+
+## Repo / build / test (verified commands)
+
+- Repo: `github.com/waefrebeorn/WuBuZephyr`, branch `main`.
+- Build: `gcc -O2 -std=c11 -Wall -Wextra -o zephyr c11/zephyr.c c11/zephyr_png.c c11/zephyr_main.c -lm -I c11`
+  (or `make` in `c11/`). No dependencies beyond libm.
+- Self-test: `./zephyr test` → `test PASS` (SNR table must stay identical;
+  legacy tile byte-parity is a hard gate).
+- Rectify regression suite: `sh tools/rectify_suite.sh ./zephyr`
+  → `SUITE checks=N fails=0` required before keeping any rectify change.
+  Assets generate deterministically into `${SUITE_ASSETS:-.../suite}` on
+  first run (`tools/suite_assets.py`); scenario sims add via
+  `tools/scenarios.py <assets_dir>`.
+- Sidecar audit: `python3 tools/audit_sidecar.py <poster.png.shapes.json>`
+  (needs numpy+soundfile on PYTHONPATH if not installed).
+- Quality measure: `python3 tools/measure.py ref.wav cand.wav`
+  (logspec error; lower better; NEVER use numeric metrics alone to judge
+  a frame — look at it).
+
+## Architecture map
+
+- `c11/zephyr.c` — STFT/ISTFT exact map, Griffin-Lim polish (env knobs
+  `ZY_GL_TOL/BETA/FAST/COARSE/DEBUG`; FGLA + coarse-GL measured NEGATIVE,
+  keep env-off), furniture (warmth strip, onset spikes, calibration),
+  gates (thermal32/grey64/jsafe16/readable1024/cividis2048/hilbert-fold4096/
+  oklab8192), header v4 (exact sample-rate table; `zy_hdr_bw` by restier).
+- `c11/zephyr_main.c` — CLI: `encode/decode` (single tile), `gaad-shapes`
+  (posters: cascade/Hilbert/`--hilbert N`/`--mixed-res`/`--octave`/
+  `--print-margin`/`--parity K`/`--ref-margin`), `gaad-decode` (composite
+  + exact fallback + score-triggered hi-res fallback + GF auto-repair +
+  alignment + silence-fill), `gaad-repair`, `rectify` (photo recovery
+  ladder), `atmos-encode/decode`, `quat-encode/decode`, `quat-vision`.
+- `c11/zephyr_png.c` — own PNG writer/reader. **Write paths are fclose-
+  checked (row110): never bypass `zephyr_png_write_gen`/`zy_close_write`.**
+- `docs/CATALOG.md` rows 1–116 are the ground truth. `docs/STRATEGIES.md`
+  tiers, `docs/IMAGE_COMPRESSION.md` gauntlet, `docs/AUDIT_25.md`,
+  `docs/SELF_IMPROVEMENT_25.md` process record. README “Current state”
+  section is kept in sync.
+
+## Recovery ladders (current state)
+
+Erasure (tiles): exact file → GF parity any-m≤K byte-identical
+(`--parity K`, K≤32, P0=XOR) → hi-res octave companion (score-triggered)
+→ composite spectral decode → per-tile alignment → silence-fill.
+Finder (photos): 4 corners → 3 (parallelogram + template-correlation
+refine, row114) → 2 adjacent/diagonal hypotheses (+handedness) → mid-edge
+LSQ + mid-agreement audit → pair cascade → convex-hull rescue →
+snap-verify all corners → threshold retries → local-normalization retry
+(row116, settled-corner template-corr trigger) → orientation cue
+(warmth greenness) + aspect-axis rotation norm.
+
+## Known limits (tracked, do not rediscover)
+
+- **hardsim XFAIL**: TL corner + all 4 mids glare-destroyed AND TL quadrant
+  won by a content impostor → wrong pick (suite `check_xfail hardsim`).
+  Wide-window template-verify was measured NEGATIVE (spurious peaks move
+  intact corners); do not retry without a fundamentally better matcher.
+- **scen_motion**: 17px directional blur > finder module → detection
+  garbage (xfail). Physical limit for profile method.
+- QR timing tracks measured NEGATIVE (detection pollution), removed row113.
+- Upfront local-normalization and Otsu both regressed benign sims; only
+  failure-triggered retries are safe. Pattern: **every rectify change must
+  pass the full suite**; generated sims repeatedly exposed gaps that
+  hand-made sims masked (rows106/107/115).
+- Composite decode recovers spectral envelope, not waveform phase.
+  JPEG 4:2:0 kills phasor/thermal-alpha; grey gate is the JPEG tier.
+- Wrong-sidecar rectify silently warps to the sidecar canvas (user error,
+  documented row112).
+
+## Open queue (suggested order)
+
+1. Promote scen_* suite checks if not yet landed; keep suite green.
+2. hardsim + scen_gradient: impostor-corner detection. Row116 measured:
+   settled-corner template-corr triggers false-fire on correct-but-
+   perspective-mismatched corners (skew 0.28). Needed: template scoring
+   with per-corner local scale/rotation (from adjacent edge tangents and
+   homography Jacobian at that corner), multi-scale um search. The
+   local-norm retry itself works (gradient exact when triggered correctly).
+3. Motion-blur scenario at len 9 (milder) as a pass-level sim; deblur
+   pre-pass only if measured.
+4. BCH-style format-info block in the margin (sidecar redundancy):
+   encode canvas/gate in margin modules; rectify cross-checks sidecar.
+5. Generative-image minting experiment (image models drawing decodable
+   posters) — research only so far; frame as experiment, not roadmap.
+6. Continue the devil's-advocate rows: every load-bearing claim gets a
+   negative control (wrong sidecar, 100× canvas, K=32 parity subsets,
+   disk-full writes — rows109–112 are the pattern).
+
+## House rules that bit us (learned the hard way)
+
+- Numbers are not evidence for *visual* claims; look at frames.
+- Buffered IO success ≠ durability (fclose checks, row110).
+- A green suite run with 0 checks is a false green — the script guards it;
+  keep the guard.
+- `/tmp` fills silently on small root overlays; keep intermediates on the
+  data volume, purge regenerable bulk, preserve inputs.
+- C11 only in `c11/`; Python is for test/asset tooling (`tools/`).
+- Catalog every measurement as a row; commit+push per row.

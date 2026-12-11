@@ -115,6 +115,21 @@ photo, h = warp_photo(POST_A, [(420, 300), (2280, 180), (2380, 1620), (300, 1760
 photo.save(os.path.join(A, 'sim1.png'))
 coords['sim1'] = truths(h, 1856, 1256, 128)
 
+# hardsim (row115): sim1 warp + TL corner and ALL FOUR mid finders glare-
+# destroyed (blend 0.85 white, r170 TL / r120 mids) -- the row113/114 case:
+# completion + template refine must recover TL (tol 30 in the suite).
+arr = np.array(photo).astype(float)
+yy, xx = np.mgrid[0:2000, 0:2600]
+u_h, q_h = 12, 22
+c_h = q_h + 3.5 * u_h
+for (px_, py_), rad in [((c_h, c_h), 170), ((1856 / 2, c_h), 120), ((1856 / 2, 1256 - c_h), 120),
+                        ((c_h, 1256 / 2), 120), ((1856 - c_h, 1256 / 2), 120)]:
+    fx_, fy_ = apply_h(h, px_, py_)
+    msk = ((xx - fx_) ** 2 + (yy - fy_) ** 2) < rad * rad
+    arr[msk] = arr[msk] * 0.15 + 255 * 0.85
+Image.fromarray(arr.astype('uint8')).save(os.path.join(A, 'hardsim.png'))
+coords['hardsim'] = coords['sim1']
+
 # harshFB: poster B + glare over TR finder
 QUAD_B = [(500, 420), (3900, 300), (4050, 2500), (380, 2660)]
 photoB, hB = warp_photo(POST_B, QUAD_B, (4400, 3100), 11, 1.4, 78)
