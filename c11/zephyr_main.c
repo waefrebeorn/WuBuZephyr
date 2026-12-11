@@ -857,6 +857,19 @@ static int do_gaad_shapes_encode(const char *in_wav, const char *out_png, Zephyr
             if (cols < 1) cols = 1;
             int rows = (N + cols - 1) / cols;
             int want = cols * rows;
+            /* clamp to the 512-leaf array AND to the audio duration: every
+               cell needs >=1s of header duration. Unclamped N=600 on 100s
+               audio silently emitted 100 tiles over 16% coverage (row109);
+               on 4s audio, 4 tiles over a mostly-black canvas. */
+            int dur_cells = (int)(frames / (size_t)(sr > 0 ? sr : 48000));
+            if (dur_cells < 1) dur_cells = 1;
+            int want0 = want;
+            while ((cols * rows > 512 || cols * rows > dur_cells) && (cols > 1 || rows > 1)) {
+                if (cols >= rows && cols > 1) cols--; else if (rows > 1) rows--; else break;
+            }
+            want = cols * rows;
+            if (want != want0)
+                printf("gaad-shapes hilbert-N: target %d clamped to %d cells (%dx%d) by leaf cap 512 / duration %ds\n", N, want, cols, rows, dur_cells);
             int g = 2;
             while (g < cols || g < rows) g *= 2;
             char *used = (char *)calloc((size_t)cols * (size_t)rows, 1);
