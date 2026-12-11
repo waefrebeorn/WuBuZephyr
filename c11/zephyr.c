@@ -385,10 +385,22 @@ static void gl_polish(Spec *sp, int n_fft, int hop, size_t len, int iters, int u
     double gl_tol = 0.01; /* measured: 0.01 costs +0.001 logspec vs 0.005 at 1.6x fewer iters (row82) */
     { const char *es = getenv("ZY_GL_EARLYSTOP"); if (es && es[0] == '0') early_stop = 0;
       const char *et = getenv("ZY_GL_TOL"); if (et) { double v = atof(et); if (v > 0) gl_tol = v; } }
+    /* FGLA momentum (Perraudin et al.): extrapolate the signal-domain
+       iterate y += beta*(y_new - y_prev) between projections, restart on
+       error increase. ZY_GL_FAST=1 enables, ZY_GL_BETA sets momentum. */
+    int gl_fast = 0; double gl_beta = 0.8;
+    { const char *ef = getenv("ZY_GL_FAST"); if (ef && ef[0] == '1') gl_fast = 1;
+      const char *eb = getenv("ZY_GL_BETA"); if (eb) { double v = atof(eb); if (v >= 0 && v < 1) gl_beta = v; } }
+    float *yprev = NULL, *ynew = NULL;
+    if (gl_fast) { yprev = (float *)xmalloc(sizeof(float) * cap); ynew = (float *)xmalloc(sizeof(float) * cap); if (!yprev || !ynew) gl_fast = 0; }
+    int have_extrap = 0;
     double prev_err = 0;
     for (int it = 0; it < iters; ++it) {
-        if (use_map) { if (istft_run_map(sp, n_fft, len, y)) break; }
-        else if (istft_run(sp, n_fft, hop, cap, y)) break;
+        if (!have_extrap) {
+            if (use_map) { if (istft_run_map(sp, n_fft, len, y)) break; }
+            else if (istft_run(sp, n_fft, hop, cap, y)) break;
+        }
+        have_extrap = 0;
         Spec ns; memset(&ns, 0, sizeof ns);
         if (use_map) { if (stft_run_map(y, len, n_fft, sp->frames, &ns)) break; }
         else if (stft_run(y, cap, n_fft, hop, &ns)) break;
@@ -403,16 +415,29 @@ static void gl_polish(Spec *sp, int n_fft, int hop, size_t len, int iters, int u
             err_den += sp->mag[i];
         }
         spec_free(&ns);
+        double err = err_den > 0 ? err_num / err_den : 0;
         if (early_stop) {
-            double err = err_den > 0 ? err_num / err_den : 0;
             if (it >= 5 && prev_err > 0 && (prev_err - err) < prev_err * gl_tol) {
                 const char *dbg = getenv("ZY_GL_DEBUG");
                 if (dbg && dbg[0] == '1') fprintf(stderr, "gl_polish: stopped at iter %d/%d\n", it + 1, iters);
                 break;
             }
-            prev_err = err;
         }
+        if (gl_fast && it + 1 < iters) {
+            if (use_map) { if (istft_run_map(sp, n_fft, len, ynew)) break; }
+            else if (istft_run(sp, n_fft, hop, cap, ynew)) break;
+            if (it == 0 || (prev_err > 0 && err > prev_err)) {
+                /* first step or error grew: plain iterate (restart) */
+                memcpy(y, ynew, sizeof(float) * cap);
+            } else {
+                for (size_t i2 = 0; i2 < cap; ++i2) y[i2] = (float)(ynew[i2] + gl_beta * (ynew[i2] - yprev[i2]));
+            }
+            float *swp = yprev; yprev = ynew; ynew = swp;
+            have_extrap = 1;
+        }
+        prev_err = err;
     }
+    free(yprev); free(ynew);
     free(y);
 }
 
