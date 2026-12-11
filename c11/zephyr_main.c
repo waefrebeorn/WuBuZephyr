@@ -367,6 +367,47 @@ static double snr_db(const float *ref, const float *est, size_t n)
 }
 
 
+/* row140: radial undistort resample (photo pixel = undistorted model:
+   out(ud) = src(ud * (1 + kc*r^2)), r normalised by half-diagonal-ish
+   (x by W/2, y by H/2), bilinear. Correction kc ~ -k_true measured. */
+static void zy_radial_plane(const float *src, float *dst, int W, int H, double kc) {
+    double cx = W * 0.5, cy = H * 0.5;
+    for (int y = 0; y < H; ++y) {
+        double yn = (y - cy) / cy;
+        for (int x = 0; x < W; ++x) {
+            double xn = (x - cx) / cx;
+            double r2 = xn * xn + yn * yn;
+            double f = 1.0 + kc * r2;
+            double sx = xn * f * cx + cx, sy = yn * f * cy + cy;
+            if (sx < 0) sx = 0; if (sy < 0) sy = 0;
+            if (sx > W - 1.001) sx = W - 1.001; if (sy > H - 1.001) sy = H - 1.001;
+            int x0 = (int)sx, y0 = (int)sy; double fx = sx - x0, fy = sy - y0;
+            const float *r0 = src + (size_t)y0 * W, *r1 = src + (size_t)(y0 + 1) * W;
+            dst[(size_t)y * W + x] = (float)(r0[x0] * (1 - fx) * (1 - fy) + r0[x0 + 1] * fx * (1 - fy)
+                                           + r1[x0] * (1 - fx) * fy + r1[x0 + 1] * fx * fy);
+        }
+    }
+}
+static float zy_radial_apply(float *lum, const float *lum_orig, uint16_t *px, int pw, int ph, int pnch, float maxv, double kc) {
+    zy_radial_plane(lum_orig, lum, pw, ph, kc);
+    float *pl = malloc(sizeof(float) * (size_t)pw * ph), *pd = malloc(sizeof(float) * (size_t)pw * ph);
+    if (pl && pd) {
+        for (int cc = 0; cc < pnch; ++cc) {
+            for (size_t i = 0; i < (size_t)pw * ph; ++i) pl[i] = px[i * pnch + cc] / maxv;
+            zy_radial_plane(pl, pd, pw, ph, kc);
+            for (size_t i = 0; i < (size_t)pw * ph; ++i) {
+                float v = pd[i] * maxv; if (v < 0) v = 0; if (v > maxv) v = maxv;
+                px[i * pnch + cc] = (uint16_t)(v + 0.5f);
+            }
+        }
+    }
+    free(pl); free(pd);
+    unsigned h2[256]; memset(h2, 0, sizeof h2);
+    for (size_t i = 0; i < (size_t)pw * ph; ++i) { int b = (int)(lum[i] * 255.0f); if (b > 255) b = 255; if (b < 0) b = 0; h2[b]++; }
+    unsigned acc3 = 0, tt = (unsigned)pw * ph, t53 = tt / 20, t603 = tt * 3 / 5; int p53 = 0, p603 = 255, seen3 = 0;
+    for (int b = 0; b < 256; ++b) { acc3 += h2[b]; if (!seen3 && acc3 >= t53) { p53 = b; seen3 = 1; } if (acc3 >= t603) { p603 = b; break; } }
+    return ((p53 + p603) * 0.5f) / 255.0f;
+}
 /* ---- row139: semantic analysis (genre/emotion colour + AI-readable tags) ----
    Analytic C11 MIR features (no weights): tempo by onset-flux
    autocorrelation with log-Gaussian preference (Ellis 2007), key/mode by
@@ -2160,7 +2201,7 @@ static int do_rectify(const char *photo_path, const char *out_png, const char *s
     int scan_attempt = 0;
     float thr_primary = thr;
     /* row129 deblur search state (failure-path only) */
-    int deblur_try = 0, deblur_nbest = 0, median_tried = 0;
+    int deblur_try = 0, deblur_nbest = 0, median_tried = 0, radial_try = 0, radial_active = 0;
     int deblur_L[8], deblur_A[8];
     float *lum_orig = NULL;
 retry_scan:;
@@ -3036,7 +3077,7 @@ hull_done:;
        exhaustion fell through and warped the last garbage quad --
        measured on nc-poster L13/L21/L33 where NODEBLUR fails loud.) */
     if (lum_orig && !quad_ok) {
-        if (deblur_nbest == 0 && deblur_try == 0 && !getenv("ZY_RECTIFY_NODEBLUR")) {
+        if (deblur_nbest == 0 && deblur_try == 0 && !radial_active && !getenv("ZY_RECTIFY_NODEBLUR")) {
             /* row138: median retry rejected; now run the deblur stage-1 search */
             fprintf(stderr, "rectify: median retry rejected; motion-deblur search...\n");
             deblur_nbest = zy_deblur_stage1(lum_orig, pw, ph, total, deblur_L, deblur_A);
@@ -3046,6 +3087,16 @@ hull_done:;
             fprintf(stderr, "rectify: deblur retry %d/%d with L=%d ang=%d (prev rejected)\n", deblur_try + 1, deblur_nbest, L, A2);
             deblur_try++;
             thr = zy_deblur_apply(lum, lum_orig, px, pw, ph, pnch, maxv, L, A2);
+            thr_primary = thr; scan_attempt = 0;
+            free(cls); cls = NULL;
+            goto retry_scan;
+        }
+        if (radial_active && radial_try < 10) {
+            /* row140: undistorted pass rejected by audit -- next kc (the refit-site gate only sees passes that settle) */
+            static const double kgrid2[10] = {-0.25,-0.20,-0.15,-0.10,-0.05,0.05,0.10,0.15,0.20,0.25};
+            double kc = kgrid2[radial_try++];
+            fprintf(stderr, "rectify: radial retry kc=%.2f (undistorted pass rejected)\n", kc);
+            thr = zy_radial_apply(lum, lum_orig, px, pw, ph, pnch, maxv, kc);
             thr_primary = thr; scan_attempt = 0;
             free(cls); cls = NULL;
             goto retry_scan;
@@ -3082,6 +3133,7 @@ hull_done:;
            corner thus gets outvoted by real mid anchors. */
         double mids_p[4][2] = {{CW / 2.0, pc[0][1]}, {CW / 2.0, pc[2][1]}, {pc[0][0], CH / 2.0}, {pc[1][0], CH / 2.0}};
         double mids_f[520][2]; int nmid = 0;
+        double mid_resid_max = 0; /* row140 detector */
         double mtol = 0.05 * (pw + ph) * 0.5;
         for (int mi = 0; mi < 4; ++mi) {
             double den = hv[6] * mids_p[mi][0] + hv[7] * mids_p[mi][1] + 1.0;
@@ -3095,6 +3147,7 @@ hull_done:;
                 if (dd < bd2) { bd2 = dd; bi = (int)ci; }
             }
             if (bi < 0) continue;
+            { double rd3 = sqrt(bd2); if (rd3 > mid_resid_max) mid_resid_max = rd3; }
             double mx2 = cls[bi].x, my2 = cls[bi].y, nc2;
             int xi = (int)(mx2 + 0.5), yi = (int)(my2 + 0.5);
             if (xi >= 0 && xi < pw && zy_scan_center(lum, pw, ph, thr, xi, yi, 1, &nc2) && fabs(nc2 - my2) < 60) my2 = nc2;
@@ -3122,6 +3175,32 @@ hull_done:;
             if (!zy_solve8(ATA, hv2)) {
                 memcpy(hv, hv2, sizeof hv);
                 fprintf(stderr, "rectify: mid-edge finders matched %d/4, LSQ homography refit\n", nmid);
+                fprintf(stderr, "rectify: mid-edge max match distance %.1f px\n", mid_resid_max);
+                /* row140: radial-distortion acceptance search. Mid-residual
+                   separates clean (0.7px) / legit curve (2.8px) from lens
+                   distortion (36.6px @k=+0.15). Retry undistorted from
+                   lum_orig over a kc grid; first kc with resid<10 wins. */
+                if (!getenv("ZY_RECTIFY_NORADIAL") && mid_resid_max > 10.0 &&
+                    (radial_active || !lum_orig) && !median_tried) {
+                    static const double kgrid[10] = {-0.25,-0.20,-0.15,-0.10,-0.05,0.05,0.10,0.15,0.20,0.25};
+                    if (!radial_active) {
+                        lum_orig = malloc(sizeof(float) * (size_t)pw * ph);
+                        if (lum_orig) memcpy(lum_orig, lum, sizeof(float) * (size_t)pw * ph);
+                        radial_active = 1; radial_try = 0;
+                    }
+                    if (lum_orig && radial_try < 10) {
+                        double kc = kgrid[radial_try++];
+                        fprintf(stderr, "rectify: possible lens distortion (mid resid %.1f px); radial retry kc=%.2f\n", mid_resid_max, kc);
+                        thr = zy_radial_apply(lum, lum_orig, px, pw, ph, pnch, maxv, kc);
+                        thr_primary = thr; scan_attempt = 0;
+                        free(cls); cls = NULL;
+                        goto retry_scan;
+                    }
+                    if (lum_orig) {
+                        fprintf(stderr, "rectify: radial search exhausted; lens distortion uncorrected (mid resid %.1f px) -- failing loud\n", mid_resid_max);
+                        free(cls); free(lum); free(lum_orig); free(px); return 1;
+                    }
+                }
             }
         }
     }
