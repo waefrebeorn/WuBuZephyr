@@ -1475,7 +1475,7 @@ static int do_gaad_shapes_encode(const char *in_wav, const char *out_png, Zephyr
     if (jf) fprintf(jf, "{\n  \"codec\": \"Zephyr-HD GAAD shapes (C11)\",\n  \"canvas\": [%d, %d],\n  \"tile_res\": %d, \"n_fft\": %d,\n  \"sample_rate\": %d,\n  \"channels\": %d, \"gate\": %d, \"depth\": %d, \"print_margin\": %d,\n  \"tiles\": [\n", poster, poster_h, T, p->n_fft, sr, nch, p->gate_mode, p->depth, print_margin);
     size_t cursor = 0;
     int uni_res = -1; /* --parity: -1 unset, -2 mixed */
-    int nwrote = 0;
+    int nwrote = 0, nfail = 0;
     /* golden-time: durations decay by phi as the spiral winds inward
        (timeline IS the GAAD shape); min 2 s, sum reconciled to total_s */
     int gt_dsec[512];
@@ -1484,7 +1484,7 @@ static int do_gaad_shapes_encode(const char *in_wav, const char *out_png, Zephyr
         /* leaves actually filled: min seconds each bounds K; durations decay
            phi^(-i/3) along spiral order, capped by cram rule (res512: 8 s,
            res1024: 16 s); reconcile TAIL-first so the head decay survives */
-        int maxd = (T >= 1024) ? 16 : 8;
+        int maxd = (int)(((T - 32) * zephyr_ladder_fft(T) / 2) / sr); if (maxd < 1) maxd = 1; /* row156: COLA/2 cap (hop<=n_fft was measured dead at hop~1000/1024) */ /* row156: COLA-derived cap (hop<=n_fft); was fixed 16/8 heuristic, itself over the line at small res (res384: 8s -> hop 1091 > 1024) */
         gt_k = nlv; /* every leaf is written: no void cells */
         /* area-matched capacities (mixed-res): durations capped per leaf by
            the resolution the leaf will actually encode at (1024:16s,
@@ -1497,46 +1497,25 @@ static int do_gaad_shapes_encode(const char *in_wav, const char *out_png, Zephyr
                 long area = (long)lv[i].w * (long)lv[i].h;
                 int lr = area >= 512L * 512L ? 1024 : (area >= 256L * 256L ? 512 : 256);
                 if (lr > T) lr = T;
-                /* row127: duration cap from the rung table (256:4, 512:8...);
-                   intermediate rungs interpolate by ladder dur_secs */
-                gt_cap[i] = 4;
-                for (int ri = 0; ri < zy_res_ladder_n; ++ri)
-                    if (zy_res_ladder[ri].res <= lr) gt_cap[i] = zy_res_ladder[ri].dur_secs;
+                /* row156: duration cap from COLA/2 (hop <= n_fft/2), computed
+                   per tier (was ladder dur_secs: 256->4s has hop 857 > 512,
+                   measured dead zone). cap = floor(feat_w * fft/2 / sr). */
+                gt_cap[i] = (int)(((lr - 32) * zephyr_ladder_fft(lr) / 2) / sr); if (gt_cap[i] < 1) gt_cap[i] = 1;
                 capsum += gt_cap[i];
             }
             if (capsum < total_s) {
-                /* proportional bend (Hamilton largest-remainder apportionment):
-                   scale caps by total_s/capsum so area tiers survive cram
-                   (1024 leaves still get ~2x a 512 leaf). The old uniform
-                   raise flattened every cap to the same bend value. */
-                double scale = (double)total_s / (double)capsum;
-                double frac[512]; int newsum = 0;
-                for (int i = 0; i < gt_k; ++i) {
-                    double q = gt_cap[i] * scale;
-                    int fl = (int)q; if (fl < 1) fl = 1;
-                    frac[i] = q - (int)q;
-                    gt_cap[i] = fl; newsum += fl;
-                }
-                for (int rem2 = total_s - newsum; rem2 > 0; --rem2) {
-                    int bi = -1; double bf = -1.0;
-                    for (int i = 0; i < gt_k; ++i) if (frac[i] > bf) { bf = frac[i]; bi = i; }
-                    if (bi < 0) break;
-                    gt_cap[bi]++; frac[bi] = -1.0;
-                }
-                while (newsum > total_s) { /* floors+min-1 overshoot: trim largest cap, tail first */
-                    int bi = -1, bv = 0;
-                    for (int i = gt_k - 1; i >= 0; --i) if (gt_cap[i] > bv) { bv = gt_cap[i]; bi = i; }
-                    if (bi < 0 || gt_cap[bi] <= 1) break;
-                    gt_cap[bi]--; newsum--;
-                }
-                fprintf(stderr, "warning: golden-time cram bend (mixed-res caps scaled x%.2f proportionally)\n", scale);
+                /* row156: cram bend REMOVED. Caps are COLA-derived hard caps
+                   (row152 guard rejects hop>n_fft tiles at encode); bending
+                   them produced posters with 0 encoded tiles (measured).
+                   Fail loud with the capacity arithmetic instead. */
+                fprintf(stderr, "gaad-shapes: poster capacity %ds < audio %ds at COLA-safe tile durations; enlarge --poster, raise --res, or shorten audio\n", capsum, (int)total_s);
+                free(ch); free(canvas); free(tile); if (jf) fclose(jf); return 1;
             }
         } else {
             for (int i = 0; i < gt_k; ++i) gt_cap[i] = maxd;
             if (gt_k * maxd < total_s) {
-                maxd = (total_s + gt_k - 1) / gt_k; /* cram bend: capacity first */
-                for (int i = 0; i < gt_k; ++i) gt_cap[i] = maxd;
-                fprintf(stderr, "warning: golden-time cram bend maxd=%ds (CF>1.5)\n", maxd);
+                fprintf(stderr, "gaad-shapes: poster capacity %ds (%d tiles x %ds COLA-safe) < audio %ds; enlarge --poster, raise --res, or shorten audio\n", gt_k * maxd, gt_k, maxd, (int)total_s);
+                free(ch); free(canvas); free(tile); if (jf) fclose(jf); return 1;
             }
         }
         double wsum = 0.0;
@@ -1558,8 +1537,10 @@ static int do_gaad_shapes_encode(const char *in_wav, const char *out_png, Zephyr
         guard = 0;
         for (int i = 0; sum < total_s && guard++ < 100000; ++i)
             if (gt_dsec[i % gt_k] < gt_cap[i % gt_k]) { gt_dsec[i % gt_k]++; sum++; }
-        guard = 0;
-        for (int i = 0; sum < total_s && guard++ < 200000; ++i) { gt_dsec[i % gt_k]++; sum++; }
+        /* row156: no uncapped overflow loop (was: gt_dsec++ past caps ->
+           COLA-rejected tiles). sum<total_s here is unreachable after the
+           capacity checks above; fail loud if ever hit. */
+        if (sum < total_s) { fprintf(stderr, "gaad-shapes: internal capacity error (alloc %d < total %d)\n", sum, (int)total_s); free(ch); free(canvas); free(tile); if (jf) fclose(jf); return 1; }
     }
     for (int i = 0; i < nlv; ++i) {
         if (golden_time && i >= gt_k) break;
@@ -1693,7 +1674,7 @@ static int do_gaad_shapes_encode(const char *in_wav, const char *out_png, Zephyr
                     (i + 1 < nlv && cursor + segf < frames) ? "," : "");
         }
         cursor += segf;
-        if (tile_ok) nwrote++;
+        if (tile_ok) nwrote++; else { nfail++; fprintf(stderr, "gaad-shapes: tile %d FAILED to encode (poster will be partial)\n", i); }
     }
     if (parity && jf) {
         int K = parity;
@@ -1893,6 +1874,8 @@ static int do_gaad_shapes_encode(const char *in_wav, const char *out_png, Zephyr
     free(canvas);
     if (rc) { fprintf(stderr, "cannot write %s\n", out_png); return 1; }
     printf("gaad-shapes encoded %d tiles -> %s (+ per-tile files + %s)\n", nwrote, out_png, jpath);
+    if (nwrote == 0) { fprintf(stderr, "gaad-shapes: no tiles encoded; refusing to emit an audio-less poster\n"); return 1; }
+    if (nfail) fprintf(stderr, "gaad-shapes: WARNING %d tile(s) failed; poster is partial (sidecar lists only written tiles)\n", nfail);
     if (ref_margin) {
         char rpath[1024];
         snprintf(rpath, sizeof rpath, "%s", out_png);
