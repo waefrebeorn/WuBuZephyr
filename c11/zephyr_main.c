@@ -841,20 +841,63 @@ static int do_gaad_shapes_encode(const char *in_wav, const char *out_png, Zephyr
     ShapeLeaf macros[64]; int nmac = 0;
     ShapeLeaf lv[512]; int nlv = 0;
     if (layout_hilbert) {
-        /* square pow2 grid, segments in Hilbert index order: measured best
+        /* Hilbert-ordered grid, segments in curve index order: measured best
            locality on real song (corr 0.304 vs row-major 0.066, max temporal
-           jump 1.0 vs 7.07 cells) -- similar sections cluster spatially */
-        int gn = (poster * poster_h > 4096 * 4096) ? 16 : 8;
-        for (int idx = 0; idx < gn * gn && nlv < 512; ++idx) {
-            int gx, gy;
-            hilbert_d2xy(gn, idx, &gx, &gy);
-            lv[nlv].x = gx * poster / gn;
-            lv[nlv].y = gy * poster_h / gn;
-            lv[nlv].w = (gx + 1) * poster / gn - gx * poster / gn;
-            lv[nlv].h = (gy + 1) * poster_h / gn - gy * poster_h / gn;
-            nlv++;
+           jump 1.0 vs 7.07 cells) -- similar sections cluster spatially.
+           Default: legacy pow2 square grid (8x8 / 16x16). --hilbert N:
+           arbitrary cell count N (row97): rectangular cols x rows grid tiling
+           the canvas, cells emitted in order-k Hilbert curve order mapped
+           down (duplicates skipped) -- full coverage for any N, curve-prefix
+           locality preserved. */
+        if (layout_hilbert > 1) {
+            /* N is a target: emits the cols x rows grid (cols*rows >= N,
+               < N+cols) tiling the canvas fully, cells in curve order */
+            int N = layout_hilbert;
+            int cols = (int)floor(sqrt((double)N * (double)poster / (double)poster_h) + 0.5);
+            if (cols < 1) cols = 1;
+            int rows = (N + cols - 1) / cols;
+            int want = cols * rows;
+            int g = 2;
+            while (g < cols || g < rows) g *= 2;
+            char *used = (char *)calloc((size_t)cols * (size_t)rows, 1);
+            for (int idx = 0; idx < g * g && nlv < want && nlv < 512; ++idx) {
+                int gx, gy;
+                hilbert_d2xy(g, idx, &gx, &gy);
+                int cx = gx * cols / g, cy = gy * rows / g;
+                if (used[cy * cols + cx]) continue;
+                used[cy * cols + cx] = 1;
+                lv[nlv].x = cx * poster / cols;
+                lv[nlv].y = cy * poster_h / rows;
+                lv[nlv].w = (cx + 1) * poster / cols - cx * poster / cols;
+                lv[nlv].h = (cy + 1) * poster_h / rows - cy * poster_h / rows;
+                nlv++;
+            }
+            for (int cy = 0; cy < rows && nlv < want && nlv < 512; ++cy)
+                for (int cx = 0; cx < cols && nlv < want && nlv < 512; ++cx) {
+                    if (used[cy * cols + cx]) continue;
+                    used[cy * cols + cx] = 1;
+                    lv[nlv].x = cx * poster / cols;
+                    lv[nlv].y = cy * poster_h / rows;
+                    lv[nlv].w = (cx + 1) * poster / cols - cx * poster / cols;
+                    lv[nlv].h = (cy + 1) * poster_h / rows - cy * poster_h / rows;
+                    nlv++;
+                }
+            free(used);
+            printf("gaad-shapes hilbert-N: target %d -> %d cells on %dx%d grid (curve order %d)\n", N, nlv, cols, rows, g);
+            nmac = cols;
+        } else {
+            int gn = (poster * poster_h > 4096 * 4096) ? 16 : 8;
+            for (int idx = 0; idx < gn * gn && nlv < 512; ++idx) {
+                int gx, gy;
+                hilbert_d2xy(gn, idx, &gx, &gy);
+                lv[nlv].x = gx * poster / gn;
+                lv[nlv].y = gy * poster_h / gn;
+                lv[nlv].w = (gx + 1) * poster / gn - gx * poster / gn;
+                lv[nlv].h = (gy + 1) * poster_h / gn - gy * poster_h / gn;
+                nlv++;
+            }
+            nmac = gn;
         }
-        nmac = gn;
     } else {
         shape_recurse(macros, &nmac, 64, 0, 0, poster, poster_h, 0);
         for (int mi = 0; mi < nmac; ++mi) {
@@ -2655,7 +2698,10 @@ int main(int argc, char **argv)
             if (xp) poster_h = atoi(xp + 1);
         }
         else if (!strcmp(argv[i], "--golden-time")) golden_time = 1;
-        else if (!strcmp(argv[i], "--hilbert")) layout_hilbert = 1;
+        else if (!strcmp(argv[i], "--hilbert")) { layout_hilbert = 1;
+            if (i + 1 < argc && argv[i + 1][0] >= '0' && argv[i + 1][0] <= '9' &&
+                (size_t)strspn(argv[i + 1], "0123456789") == strlen(argv[i + 1]))
+                layout_hilbert = atoi(argv[++i]); }
         else if (!strcmp(argv[i], "--mixed-res")) mixed_res = 1;
         else if (!strcmp(argv[i], "--octave")) octave = 1;
         else if (!strcmp(argv[i], "--ref-margin")) ref_margin = 1;
