@@ -2014,6 +2014,17 @@ int zephyr_encode_quat(const ZephyrParams *p, const float *chL, const float *chR
     int frames = p->res - 2 * ZY_SIDE_W;
     int bins = p->n_fft / 2 + 1;
     if (frames < 16 || !out_rgba16) return -1;
+    /* row165: COLA guard mirroring encode_core (row152): hop = n/frames;
+       hop > n_fft measured dead (quat dur30 res1024 hop1451 SNR 2.9dB) */
+    {
+        long hopq = frames > 0 ? (long)(n / (size_t)frames) : 0;
+        if (hopq > p->n_fft) {
+            fprintf(stderr, "zephyr: quat duration too long for one tile: hop %ld > n_fft %d (res %d); use smaller --dur or larger --res\n", hopq, p->n_fft, p->res);
+            return -1;
+        }
+        if (hopq > p->n_fft / 2)
+            fprintf(stderr, "zephyr: warning: quat hop %ld > n_fft/2 %d (COLA degraded zone)\n", hopq, p->n_fft / 2);
+    }
     Spec sl, sr2;
     memset(&sl, 0, sizeof sl); memset(&sr2, 0, sizeof sr2);
     if (stft_run_map(chL, n, p->n_fft, frames, &sl)) return -1;
