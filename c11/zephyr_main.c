@@ -4686,6 +4686,129 @@ static int do_quat_decode(const char *in_png, const char *out_wav, ZephyrParams 
     return 0;
 }
 
+
+/* ---- row166: quat poster (multi-tile stereo canvas + JSON manifest) ----
+   Tiles: zephyr_encode_quat segments of tile_dur seconds (COLA-guarded in
+   core, row165) placed on an RGBA16 grid canvas. Manifest sidecar:
+   <out>.quatposter.json {codec, sample_rate, duration_secs(total),
+   tile_dur, n_fft, res, canvas:[W,H], tile:[tw,th],
+   tiles:[{i,x,y,start_s}]}. Decode extracts tiles losslessly (canvas is
+   the stored PNG; tiles are exact sub-rectangles) and concatenates. */
+static int poster_sidecar_val(const char *txt, const char *key);
+static int do_quat_poster_encode(const char *in_wav, const char *out_png, ZephyrParams *p, int tile_dur)
+{
+    float *ch; int nch, sr; size_t frames;
+    if (zephyr_wav_read(in_wav, &ch, &nch, &sr, &frames)) { fprintf(stderr, "cannot read %s\n", in_wav); return 1; }
+    if (nch < 2) { fprintf(stderr, "quat-poster-encode needs stereo input\n"); free(ch); return 1; }
+    p->sample_rate = sr;
+    if (tile_dur < 1) tile_dur = 4;
+    size_t tile_n = (size_t)sr * (size_t)tile_dur;
+    int ntiles = (int)((frames + tile_n - 1) / tile_n);
+    if (ntiles < 1) ntiles = 1;
+    int cols = (int)ceil(sqrt((double)ntiles));
+    int rows = (ntiles + cols - 1) / cols;
+    /* probe first tile for W,H */
+    int TW = 0, TH = 0;
+    {
+        float *L = calloc(tile_n, sizeof(float)), *R = calloc(tile_n, sizeof(float));
+        uint16_t *tmp = malloc(sizeof(uint16_t) * (size_t)(p->res) * (size_t)(p->n_fft / 2 + 1) * 4);
+        if (!L || !R || !tmp) { free(ch); free(L); free(R); free(tmp); return 1; }
+        size_t cp = frames < tile_n ? frames : tile_n;
+        memcpy(L, ch, cp * sizeof(float)); memcpy(R, ch + frames, cp * sizeof(float));
+        int rc = zephyr_encode_quat(p, L, R, tile_n, tmp, &TW, &TH);
+        free(L); free(R); free(tmp);
+        if (rc || TW < 16 || TH < 2) { free(ch); fprintf(stderr, "quat-poster: first tile encode failed (COLA?)\n"); return 1; }
+    }
+    int CW = cols * TW, CH = rows * TH;
+    uint16_t *canvas = calloc((size_t)CW * CH * 4, sizeof(uint16_t));
+    if (!canvas) { free(ch); return 1; }
+    char jp[1200]; snprintf(jp, sizeof jp, "%s.quatposter.json", out_png);
+    FILE *jf = fopen(jp, "w");
+    if (!jf) { free(ch); free(canvas); return 1; }
+    fprintf(jf, "{\n  \"codec\": \"Zephyr-HD quat poster (C11)\",\n  \"sample_rate\": %d,\n  \"duration_secs\": %d,\n  \"tile_dur\": %d,\n  \"n_fft\": %d, \"res\": %d,\n  \"canvas\": [%d, %d], \"tile\": [%d, %d], \"tiles\": [\n",
+            sr, (int)((frames + sr - 1) / sr), tile_dur, p->n_fft, p->res, CW, CH, TW, TH);
+    int nfail = 0;
+    for (int t = 0; t < ntiles; ++t) {
+        float *L = calloc(tile_n, sizeof(float)), *R = calloc(tile_n, sizeof(float));
+        uint16_t *tmp = malloc(sizeof(uint16_t) * (size_t)TW * TH * 4);
+        if (!L || !R || !tmp) { free(L); free(R); free(tmp); nfail++; continue; }
+        size_t base = (size_t)t * tile_n;
+        size_t cp = (frames > base) ? ((frames - base) < tile_n ? (frames - base) : tile_n) : 0;
+        if (cp) { memcpy(L, ch + base, cp * sizeof(float)); memcpy(R, ch + frames + base, cp * sizeof(float)); }
+        int tw2 = TW, th2 = TH;
+        int rc = zephyr_encode_quat(p, L, R, tile_n, tmp, &tw2, &th2);
+        free(L); free(R);
+        if (rc || tw2 != TW || th2 != TH) { free(tmp); nfail++; continue; }
+        int gx = (t % cols) * TW, gy = (t / cols) * TH;
+        for (int y = 0; y < TH; ++y)
+            memcpy(canvas + ((size_t)(gy + y) * CW + gx) * 4, tmp + (size_t)y * TW * 4, sizeof(uint16_t) * TW * 4);
+        free(tmp);
+        fprintf(jf, "    {\"i\": %d, \"x\": %d, \"y\": %d, \"start_s\": %d}%s\n", t, gx, gy, t * tile_dur, t + 1 < ntiles ? "," : "");
+    }
+    fprintf(jf, "  ]\n}\n");
+    if (zy_close_write(jf, jp)) { free(ch); free(canvas); return 1; }
+    int rc = zephyr_png_write_gen(out_png, canvas, CW, CH, 4, 16);
+    free(canvas); free(ch);
+    if (rc) { fprintf(stderr, "cannot write %s\n", out_png); return 1; }
+    if (nfail) { fprintf(stderr, "quat-poster: WARNING %d tile(s) failed\n", nfail); if (nfail == ntiles) return 1; }
+    printf("quat-poster-encoded %d tiles -> %s (%dx%d RGBA16)\n", ntiles - nfail, out_png, CW, CH);
+    return 0;
+}
+static int do_quat_poster_decode(const char *in_png, const char *out_wav, ZephyrParams *p)
+{
+    char jp[1200]; snprintf(jp, sizeof jp, "%s.quatposter.json", in_png);
+    FILE *jf = fopen(jp, "rb"); /* CRLF-safe (text mode broke ftell/fread) */
+    if (!jf) { fprintf(stderr, "sidecar %s missing\n", jp); return 1; }
+    fseek(jf, 0, SEEK_END); long jsz = ftell(jf); fseek(jf, 0, SEEK_SET);
+    char *txt = malloc(jsz + 1);
+    if (!txt || fread(txt, 1, jsz, jf) != (size_t)jsz) { free(txt); fclose(jf); return 1; }
+    fclose(jf); txt[jsz] = 0;
+    int sr = poster_sidecar_val(txt, "\"sample_rate\"");
+    int tile_dur = poster_sidecar_val(txt, "\"tile_dur\"");
+    int n_fft = poster_sidecar_val(txt, "\"n_fft\"");
+    int res = poster_sidecar_val(txt, "\"res\"");
+    /* tile dims from canvas array */
+    int TW = 0, TH = 0;
+    { const char *q = strstr(txt, "\"tile\": ["); if (q) { const char *c = strchr(q, '['); if (c) { TW = atoi(c + 1); const char *c2 = strchr(c + 1, ','); if (c2) TH = atoi(c2 + 1); } } }
+    /* count tiles by scanning "start_s" */
+    int ntiles = 0; { const char *q = txt; while ((q = strstr(q, "\"start_s\"")) != NULL) { ntiles++; q += 9; } }
+    free(txt);
+    if (sr < 1 || tile_dur < 1 || TW < 16 || TH < 2 || ntiles < 1) { fprintf(stderr, "bad quatposter sidecar\n"); return 1; }
+    if (n_fft >= 256 && (n_fft & (n_fft - 1)) == 0) p->n_fft = n_fft;
+    if (res >= 64) p->res = res;
+    p->sample_rate = sr; p->duration_secs = tile_dur;
+    uint16_t *img; int W, H, nch, depth;
+    if (zephyr_png_read_gen(in_png, &img, &W, &H, &nch, &depth)) { fprintf(stderr, "cannot read %s\n", in_png); return 1; }
+    if (nch != 4 || depth != 16) { fprintf(stderr, "quat-poster-decode needs RGBA16 canvas\n"); free(img); return 1; }
+    int cols = (W + TW - 1) / TW;
+    size_t tile_n = (size_t)sr * (size_t)tile_dur;
+    float *allL = calloc((size_t)ntiles * tile_n, sizeof(float)), *allR = calloc((size_t)ntiles * tile_n, sizeof(float));
+    uint16_t *tile = malloc(sizeof(uint16_t) * (size_t)TW * TH * 4);
+    if (!allL || !allR || !tile) { free(img); free(allL); free(allR); free(tile); return 1; }
+    int nfail = 0;
+    for (int t = 0; t < ntiles; ++t) {
+        int gx = (t % cols) * TW, gy = (t / cols) * TH;
+        if (gx + TW > W || gy + TH > H) { nfail++; continue; }
+        for (int y = 0; y < TH; ++y)
+            memcpy(tile + (size_t)y * TW * 4, img + ((size_t)(gy + y) * W + gx) * 4, sizeof(uint16_t) * TW * 4);
+        float *L = allL + (size_t)t * tile_n, *R = allR + (size_t)t * tile_n;
+        if (zephyr_decode_quat(p, tile, TW, TH, L, R, tile_n)) nfail++;
+    }
+    free(img); free(tile);
+    if (nfail == ntiles) { free(allL); free(allR); fprintf(stderr, "quat-poster: all tiles failed\n"); return 1; }
+    size_t total = (size_t)ntiles * tile_n;
+    float *both = malloc(sizeof(float) * total * 2);
+    if (!both) { free(allL); free(allR); return 1; }
+    memcpy(both, allL, total * sizeof(float)); memcpy(both + total, allR, total * sizeof(float));
+    free(allL); free(allR);
+    int rc = zephyr_wav_write(out_wav, both, 2, sr, total, 1);
+    free(both);
+    if (rc) { fprintf(stderr, "cannot write %s\n", out_wav); return 1; }
+    if (nfail) fprintf(stderr, "quat-poster: WARNING %d tile(s) failed (zero-filled)\n", nfail);
+    printf("quat-poster-decoded %d tiles -> %s\n", ntiles - nfail, out_wav);
+    return 0;
+}
+
 static int poster_sidecar_val(const char *txt, const char *key)
 {
     const char *q = strstr(txt, key);
@@ -4983,6 +5106,8 @@ int main(int argc, char **argv)
     if (!strcmp(cmd, "gaad-decode")) return do_gaad_decode(in, out, p.gl_iters);
     if (!strcmp(cmd, "quat-encode")) return do_quat_encode(in, out, &p);
     if (!strcmp(cmd, "quat-decode")) return do_quat_decode(in, out, &p);
+    if (!strcmp(cmd, "quat-poster-encode")) return do_quat_poster_encode(in, out, &p, p.duration_secs);
+    if (!strcmp(cmd, "quat-poster-decode")) return do_quat_poster_decode(in, out, &p);
     if (!strcmp(cmd, "semantic")) return do_semantic(in, out);
     if (!strcmp(cmd, "quat-vision")) return do_quat_vision(in, out);
     fprintf(stderr, "unknown command %s\n", cmd);
