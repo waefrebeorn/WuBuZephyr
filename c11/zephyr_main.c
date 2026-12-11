@@ -18,6 +18,15 @@
 #include <stdlib.h>
 #include <string.h>
 
+static const char *zy_path_lastsep(const char *s) {
+    const char *a = strrchr(s, '/'), *b = strrchr(s, '\\');
+    return (a && b) ? (a > b ? a : b) : (a ? a : b);
+}
+static const char *zy_path_base(const char *s) {
+    const char *x = zy_path_lastsep(s);
+    return x ? x + 1 : s;
+}
+
 #define ZY_CURR_H 16
 #define ZY_GRID_COLS 3
 #define ZY_BED71 8
@@ -1227,7 +1236,7 @@ static int do_gaad_shapes_encode(const char *in_wav, const char *out_png, Zephyr
                 char *hd = strrchr(hpath, '.'); if (hd) strcpy(hd, "_hi1024.png");
                 if (!zephyr_encode_gen(&tp2, segbuf, segf, tile)) {
                     if (!zephyr_png_write_gen(hpath, tile, 1024, 1024, nch_out, tp.depth == 16 ? 16 : 8)) {
-                        const char *hbn = strrchr(hpath, '/'); hbn = hbn ? hbn + 1 : hpath;
+                        const char *hbn = zy_path_base(hpath);
                         snprintf(hi_part, sizeof hi_part, ", \"hi_file\": \"%s\"", hbn);
                     }
                 }
@@ -1241,7 +1250,7 @@ static int do_gaad_shapes_encode(const char *in_wav, const char *out_png, Zephyr
             snprintf(pp, sizeof peaks_part - (size_t)(pp - peaks_part), "]");
         }
         if (jf && tile_ok) {
-            const char *bn = strrchr(tpath, '/'); bn = bn ? bn + 1 : tpath;
+            const char *bn = zy_path_base(tpath);
             fprintf(jf, "    {\"i\": %d, \"rect\": [%d, %d, %d, %d], \"start_s\": %.3f, \"dur_s\": %d, \"res\": %d, \"file\": \"%s\"%s%s}%s\n",
                     i, lv[i].x, lv[i].y, lv[i].w, lv[i].h, (double)cursor / sr, dsec, lres, bn, hi_part, peaks_part,
                     (i + 1 < nlv && cursor + segf < frames) ? "," : "");
@@ -1288,7 +1297,7 @@ static int do_gaad_shapes_encode(const char *in_wav, const char *out_png, Zephyr
                 const char *bn0 = NULL; char pp0[1100];
                 snprintf(pp0, sizeof pp0, "%s_parity.png", stem);
                 if (!zephyr_png_write_gen(pp0, accs[0], pw2, ph2, pn2, pd2)) {
-                    bn0 = strrchr(pp0, '/'); bn0 = bn0 ? bn0 + 1 : pp0;
+                    bn0 = zy_path_base(pp0);
                     wrote_par = 1;
                     for (int j = 1; j < K; ++j) {
                         char pp[1100]; snprintf(pp, sizeof pp, "%s_parity%d.png", stem, j);
@@ -1460,6 +1469,10 @@ static int do_gaad_shapes_encode(const char *in_wav, const char *out_png, Zephyr
 
 
 /* ---- photo rectification: QR-style finder detection + homography ---- */
+/* last path separator (either slash kind): Windows accepts both in fopen
+   but mixed-separator paths (e.g. Python os.path.join output) broke
+   dir-derivation that only looked for '/' (row123: gaad-repair reported
+   all tiles bad + 0 usable parities for backslash-joined poster paths) */
 typedef struct { float x, y, exp; } ZyCand;
 static int zy_solve8(double A[8][9], double x[8]) {
     for (int c = 0; c < 8; ++c) {
@@ -2971,9 +2984,9 @@ static int gaad_try_exact(const char *poster_png, const char *cur, size_t olen, 
     size_t nl = (size_t)(hq - hk);
     if (nl == 0 || nl >= sizeof name) return -1;
     memcpy(name, hk, nl); name[nl] = 0;
-    { const char *bs = strrchr(name, '/'); if (bs) memmove(name, bs + 1, strlen(bs + 1) + 1); } /* basename only: sidecar must not escape poster dir (audit #7) */
+    { const char *bs = zy_path_lastsep(name); if (bs) memmove(name, bs + 1, strlen(bs + 1) + 1); } /* basename only: sidecar must not escape poster dir (audit #7) */
     char path[1024];
-    const char *slash = strrchr(poster_png, '/');
+    const char *slash = zy_path_lastsep(poster_png);
     if (slash) {
         size_t dl = (size_t)(slash - poster_png) + 1;
         if (dl + nl + 1 > sizeof path) return -1;
@@ -3018,7 +3031,7 @@ static int gaad_parity_repair(const char *poster_png, int verbose)
     char pname[512]; size_t pnl = (size_t)(pq - pk);
     if (pnl == 0 || pnl >= sizeof pname) { free(txt); return 1; }
     memcpy(pname, pk, pnl); pname[pnl] = 0;
-    const char *bs = strrchr(pname, '/'); if (bs) memmove(pname, bs + 1, strlen(bs + 1) + 1);
+    const char *bs = zy_path_lastsep(pname); if (bs) memmove(pname, bs + 1, strlen(bs + 1) + 1);
     int K = 1;
     const char *ck = strstr(txt, "\"parity_count\": ");
     if (ck) sscanf(ck + strlen("\"parity_count\": "), "%d", &K);
@@ -3026,7 +3039,7 @@ static int gaad_parity_repair(const char *poster_png, int verbose)
     /* parity stem: "<base>_parity.png" -> prefix "<base>" */
     char pfx[512]; snprintf(pfx, sizeof pfx, "%s", pname);
     char *pe = strstr(pfx, "_parity"); if (pe) *pe = 0;
-    char pdir[1024]; const char *slash = strrchr(poster_png, '/');
+    char pdir[1024]; const char *slash = zy_path_lastsep(poster_png);
     if (slash) { size_t dl = (size_t)(slash - poster_png) + 1; if (dl >= sizeof pdir) { free(txt); return 1; } memcpy(pdir, poster_png, dl); pdir[dl] = 0; }
     else pdir[0] = 0;
     /* scan tile files from sidecar */
@@ -3044,7 +3057,7 @@ static int gaad_parity_repair(const char *poster_png, int verbose)
                 size_t nl = (size_t)(fq - fk);
                 if (nl > 0 && nl < sizeof names[0]) {
                     memcpy(names[nt], fk, nl); names[nt][nl] = 0;
-                    const char *b2 = strrchr(names[nt], '/'); if (b2) memmove(names[nt], b2 + 1, strlen(b2 + 1) + 1);
+                    const char *b2 = zy_path_lastsep(names[nt]); if (b2) memmove(names[nt], b2 + 1, strlen(b2 + 1) + 1);
                     bad[nt] = 0;
                     char tp3[1200]; snprintf(tp3, sizeof tp3, "%s%s", pdir, names[nt]);
                     uint16_t *px3 = NULL; int w3, h3, n3, d3;
