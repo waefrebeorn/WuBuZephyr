@@ -1411,6 +1411,16 @@ static int do_rectify(const char *photo_path, const char *out_png, const char *s
     const char *mk = strstr(txt, "\"print_margin\": ");
     if (ck) sscanf(ck + strlen("\"canvas\": ["), "%d, %d]", &CW, &CH);
     if (mk) sscanf(mk + strlen("\"print_margin\": "), "%d", &M);
+    /* tile rects for the post-warp orientation cue (row100) */
+    int trect[512][4]; int ntrect = 0;
+    { const char *rp = txt;
+      while (ntrect < 512 && (rp = strstr(rp, "\"rect\": [")) != NULL) {
+          int rx, ry, rw2, rh2;
+          if (sscanf(rp + strlen("\"rect\": ["), "%d, %d, %d, %d]", &rx, &ry, &rw2, &rh2) == 4) {
+              trect[ntrect][0] = rx; trect[ntrect][1] = ry; trect[ntrect][2] = rw2; trect[ntrect][3] = rh2; ntrect++;
+          }
+          rp += 8;
+      } }
     free(txt);
     if (CW <= 0 || CH <= 0 || M <= 0) {
         fprintf(stderr, "rectify: sidecar lacks canvas/print_margin (encode with --print-margin)\n");
@@ -1843,6 +1853,46 @@ static int do_rectify(const char *photo_path, const char *out_png, const char *s
         }
     }
     free(lum); free(px);
+    {   /* orientation cue (row100): warmth strips sit at tile BOTTOMS
+           (greenness bottom-top measured +0.20..+0.42 of full scale on every
+           poster type). A 180deg-inverted photo warps geometrically perfect
+           but upside-down (rotation norm assumes poster-down = photo-down);
+           negative cue -> rotate the warped poster 180deg. */
+        if (pnch >= 3 && ntrect > 0) {
+            double bot = 0, top = 0; int used = 0;
+            float mvx = pdepth == 16 ? 65535.0f : 255.0f;
+            for (int ti = 0; ti < ntrect; ++ti) {
+                int rx = trect[ti][0], ry = trect[ti][1], rw2 = trect[ti][2], rh2 = trect[ti][3];
+                int hh = rh2 / 50; if (hh < 2) hh = 2;
+                if (rx < 0 || ry < 0 || rw2 < 8 || rh2 < 16 || rx + rw2 > CW || ry + rh2 > CH) continue;
+                double sb = 0, st = 0;
+                for (int yy = ry + rh2 - hh; yy < ry + rh2; ++yy)
+                    for (int xx = rx; xx < rx + rw2; ++xx) {
+                        uint16_t *px2 = out + ((size_t)yy * CW + xx) * (size_t)pnch;
+                        sb += (double)px2[1] - 0.5 * ((double)px2[0] + (double)px2[2]);
+                    }
+                for (int yy = ry; yy < ry + hh; ++yy)
+                    for (int xx = rx; xx < rx + rw2; ++xx) {
+                        uint16_t *px2 = out + ((size_t)yy * CW + xx) * (size_t)pnch;
+                        st += (double)px2[1] - 0.5 * ((double)px2[0] + (double)px2[2]);
+                    }
+                bot += sb / ((double)hh * rw2); top += st / ((double)hh * rw2); used++;
+            }
+            if (used > 0) {
+                double cue = (bot - top) / used / mvx;
+                fprintf(stderr, "rectify: orientation cue %.3f (%d tiles)\n", cue, used);
+                if (cue < -0.03) { /* inverted cues dilute (rect sampling mixes tiles on a flipped warp; measured -0.063) while upright cues are +0.2..+0.42 */
+                    size_t npix = (size_t)CW * (size_t)CH;
+                    for (size_t i = 0; i < npix / 2; ++i) {
+                        uint16_t *p1 = out + i * (size_t)pnch;
+                        uint16_t *p2 = out + (npix - 1 - i) * (size_t)pnch;
+                        for (int cc = 0; cc < pnch; ++cc) { uint16_t tv = p1[cc]; p1[cc] = p2[cc]; p2[cc] = tv; }
+                    }
+                    fprintf(stderr, "rectify: poster was photographed inverted; rotated warped output 180deg\n");
+                }
+            }
+        }
+    }
     int rc = zephyr_png_write_gen(out_png, out, CW, CH, pnch, pdepth);
     free(out);
     if (rc) { fprintf(stderr, "rectify: write failed\n"); return 1; }
