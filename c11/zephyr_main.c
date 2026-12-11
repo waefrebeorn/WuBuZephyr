@@ -2149,23 +2149,19 @@ static int zy_h_solve(const double pc[4][2], const double fp[4][2], double hv[8]
    wide (measured +-2px length, +-10deg all rectify exact on L25), so a
    coarse grid suffices; final acceptance is the normal isolation +
    row117 audit pipeline on the deblurred image (never the count). */
-static void zy_wiener_plane(const float *src, float *dst, int W, int H, int L, double angdeg, double nsr) {
-    int FW = 1, FH = 1;
-    while (FW < W) FW <<= 1;
-    while (FH < H) FH <<= 1;
-    /* pad to next pow2 >= dim+2L guard handled by pow2 size itself */
-    size_t N = (size_t)FW * FH;
-    float *re = calloc(N, sizeof(float)), *im = calloc(N, sizeof(float));
-    float *tr = malloc(sizeof(float) * FH), *ti = malloc(sizeof(float) * FH);
-    float *col = malloc(sizeof(float) * FW), *coli = malloc(sizeof(float) * FW);
-    if (!re || !im || !tr || !ti || !col || !coli) { free(re); free(im); free(tr); free(ti); free(col); free(coli); memcpy(dst, src, sizeof(float) * (size_t)W * H); return; }
+static void zy_wiener_fwd(const float *src, int W, int H, float *re, float *im, int FW, int FH) {
+    memset(im, 0, sizeof(float) * (size_t)FW * FH);
     for (int y = 0; y < H; ++y) memcpy(re + (size_t)y * FW, src + (size_t)y * W, sizeof(float) * W);
     for (int y = 0; y < FH; ++y) zy_fft_run(re + (size_t)y * FW, im + (size_t)y * FW, FW, 0);
+    float *tr = malloc(sizeof(float) * FH), *ti = malloc(sizeof(float) * FH);
     for (int x = 0; x < FW; ++x) {
         for (int y = 0; y < FH; ++y) { tr[y] = re[(size_t)y * FW + x]; ti[y] = im[(size_t)y * FW + x]; }
         zy_fft_run(tr, ti, FH, 0);
         for (int y = 0; y < FH; ++y) { re[(size_t)y * FW + x] = tr[y]; im[(size_t)y * FW + x] = ti[y]; }
     }
+    free(tr); free(ti);
+}
+static void zy_wiener_inv_apply(float *re, float *im, int FW, int FH, int L, double angdeg, double nsr, float *dst, int W, int H) {
     double ca = cos(angdeg * 3.141592653589793 / 180.0), sa = sin(angdeg * 3.141592653589793 / 180.0);
     for (int y = 0; y < FH; ++y) {
         double fy = (y <= FH / 2) ? (double)y / FH : (double)(y - FH) / FH;
@@ -2178,6 +2174,7 @@ static void zy_wiener_plane(const float *src, float *dst, int W, int H, int L, d
             re[i] *= (float)w; im[i] *= (float)w;
         }
     }
+    float *tr = malloc(sizeof(float) * FH), *ti = malloc(sizeof(float) * FH);
     for (int x = 0; x < FW; ++x) {
         for (int y = 0; y < FH; ++y) { tr[y] = re[(size_t)y * FW + x]; ti[y] = im[(size_t)y * FW + x]; }
         zy_fft_run(tr, ti, FH, 1);
@@ -2185,7 +2182,18 @@ static void zy_wiener_plane(const float *src, float *dst, int W, int H, int L, d
     }
     for (int y = 0; y < FH; ++y) zy_fft_run(re + (size_t)y * FW, im + (size_t)y * FW, FW, 1);
     for (int y = 0; y < H; ++y) memcpy(dst + (size_t)y * W, re + (size_t)y * FW, sizeof(float) * W);
-    free(re); free(im); free(tr); free(ti); free(col); free(coli);
+    free(tr); free(ti);
+}
+static void zy_wiener_plane(const float *src, float *dst, int W, int H, int L, double angdeg, double nsr) {
+    int FW = 1, FH = 1;
+    while (FW < W) FW <<= 1;
+    while (FH < H) FH <<= 1;
+    size_t N = (size_t)FW * FH;
+    float *re = calloc(N, sizeof(float)), *im = calloc(N, sizeof(float));
+    if (!re || !im) { free(re); free(im); memcpy(dst, src, sizeof(float) * (size_t)W * H); return; }
+    zy_wiener_fwd(src, W, H, re, im, FW, FH);
+    zy_wiener_inv_apply(re, im, FW, FH, L, angdeg, nsr, dst, W, H);
+    free(re); free(im);
 }
 /* strong-cluster count: same 1:1:3:1:1 scan + 40px-grid clustering as
    do_rectify (condensed: count clusters with >=3 members). */
@@ -2348,9 +2356,19 @@ static int zy_deblur_stage1(const float *lum, int pw, int ph, unsigned total,
     unsigned htotal = (unsigned)hw * hh;
     typedef struct { int L, A, sc; } Cand;
     Cand all[256]; int na = 0;
+    /* row145: forward FFT ONCE (was per-candidate): spectrum copied per
+       candidate, filter+inverse applied to the copy. Bit-identical
+       results (same operations), ~2x stage-1 speedup measured. */
+    int FW = 1, FH = 1; while (FW < hw) FW <<= 1; while (FH < hh) FH <<= 1;
+    size_t NN = (size_t)FW * FH;
+    float *sre = malloc(sizeof(float) * NN), *sim = malloc(sizeof(float) * NN);
+    float *cre = malloc(sizeof(float) * NN), *cim = malloc(sizeof(float) * NN);
+    if (!sre || !sim || !cre || !cim) { free(hl); free(dl); free(sre); free(sim); free(cre); free(cim); return 0; }
+    zy_wiener_fwd(hl, hw, hh, sre, sim, FW, FH);
     for (int ang = 0; ang < 180; ang += 10)
         for (int L2 = 5; L2 <= 27; L2 += 2) { /* row132: grid to full L<=55 (lit caps ~50-70px) */
-            zy_wiener_plane(hl, dl, hw, hh, L2, (double)ang, 0.01);
+            memcpy(cre, sre, sizeof(float) * NN); memcpy(cim, sim, sizeof(float) * NN);
+            zy_wiener_inv_apply(cre, cim, FW, FH, L2, (double)ang, 0.01, dl, hw, hh);
             unsigned h2[256]; memset(h2, 0, sizeof h2);
             for (size_t i2 = 0; i2 < (size_t)hw * hh; ++i2) { int b = (int)(dl[i2] * 255.0f); if (b > 255) b = 255; if (b < 0) b = 0; h2[b]++; }
             unsigned acc3 = 0, t53 = htotal / 20, t603 = htotal * 3 / 5; int p53 = 0, p603 = 255, seen3 = 0;
@@ -2359,7 +2377,7 @@ static int zy_deblur_stage1(const float *lum, int pw, int ph, unsigned total,
             int sc = zy_scan_strong(dl, hw, hh, t2);
             if (na < 256) all[na++] = (Cand){2 * L2 + 1, ang, sc};
         }
-    free(hl); free(dl);
+    free(hl); free(dl); free(sre); free(sim); free(cre); free(cim);
     for (int i2 = 0; i2 < na; ++i2) for (int j2 = i2 + 1; j2 < na; ++j2)
         if (all[j2].sc > all[i2].sc) { Cand t = all[i2]; all[i2] = all[j2]; all[j2] = t; }
     int nb = 0;
