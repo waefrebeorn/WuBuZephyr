@@ -2744,6 +2744,23 @@ hull_done:;
             free(cls); cls = NULL;
             goto retry_scan;
         }
+        /* row141: barrel isolation failure -- radial kc search after deblur
+           exhaustion (undistortion restores quadrant assignment). */
+        if (!getenv("ZY_RECTIFY_NORADIAL") && !radial_active) {
+            static const double kgrid1[10] = {-0.25,-0.20,-0.15,-0.10,-0.05,0.05,0.10,0.15,0.20,0.25};
+            if (!lum_orig) {
+                lum_orig = malloc(sizeof(float) * (size_t)pw * ph);
+                if (lum_orig) memcpy(lum_orig, lum, sizeof(float) * (size_t)pw * ph);
+            }
+            if (lum_orig && radial_try < 10) {
+                double kc = kgrid1[radial_try++]; radial_active = 1;
+                fprintf(stderr, "rectify: isolation failed; radial retry kc=%.2f\n", kc);
+                thr = zy_radial_apply(lum, lum_orig, px, pw, ph, pnch, maxv, kc);
+                thr_primary = thr; scan_attempt = 0;
+                free(cls); cls = NULL;
+                goto retry_scan;
+            }
+        }
         if (lum_orig) { memcpy(lum, lum_orig, sizeof(float) * (size_t)pw * ph); free(lum_orig); lum_orig = NULL; }
         fprintf(stderr, "rectify: could not isolate 4 corner finders (%d quadrants, %zu clusters)\n", have, ncl);
         free(cls); free(lum); free(px); return 1;
@@ -3091,10 +3108,10 @@ hull_done:;
             free(cls); cls = NULL;
             goto retry_scan;
         }
-        if (radial_active && radial_try < 10) {
+        if (!getenv("ZY_RECTIFY_NORADIAL") && radial_try < 10) { /* row141: median_tried no longer blocks (lum_orig is the pristine source) */
             /* row140: undistorted pass rejected by audit -- next kc (the refit-site gate only sees passes that settle) */
             static const double kgrid2[10] = {-0.25,-0.20,-0.15,-0.10,-0.05,0.05,0.10,0.15,0.20,0.25};
-            double kc = kgrid2[radial_try++];
+            radial_active = 1; double kc = kgrid2[radial_try++];
             fprintf(stderr, "rectify: radial retry kc=%.2f (undistorted pass rejected)\n", kc);
             thr = zy_radial_apply(lum, lum_orig, px, pw, ph, pnch, maxv, kc);
             thr_primary = thr; scan_attempt = 0;
