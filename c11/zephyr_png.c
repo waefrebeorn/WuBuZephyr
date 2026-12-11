@@ -153,9 +153,11 @@ int zephyr_png_write_gen(const char *path, const uint16_t *px, int w, int h, int
         FILE *f = fopen(path, "wb");
         if (!f) goto fail;
         size_t wr = fwrite(g.buf, 1, g.len, f);
-        fclose(f);
+        int fc = fclose(f);
         free(g.buf);
-        return wr == g.len ? 0 : -1;
+        /* fclose flushes stdio buffers: a full disk can pass fwrite yet
+           fail here (row110) -- check both or PNGs corrupt silently */
+        return (wr == g.len && fc == 0) ? 0 : -1;
     }
 fail:
     free(g.buf);

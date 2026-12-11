@@ -24,6 +24,16 @@
 
 static float clampf_(float x) { return x < -1.0f ? -1.0f : (x > 1.0f ? 1.0f : x); }
 
+/* checked close for written text files: fflush+fclose failures (disk
+   full) otherwise leave 0-byte/truncated sidecars undetected (row110) */
+static int zy_close_write(FILE *f, const char *path) {
+    int bad = 0;
+    if (fflush(f)) bad = 1;
+    if (fclose(f)) bad = 1;
+    if (bad) fprintf(stderr, "cannot write %s (disk full?)\n", path);
+    return bad ? -1 : 0;
+}
+
 /* ---------------- WAV ---------------- */
 
 static uint32_t rd32le(const unsigned char *p)
@@ -270,7 +280,7 @@ static int do_atmos_encode(const char *in_wav, const char *out_png, ZephyrParams
                             c, c - ZY_BED71 + 1, peaks[c], c + 1 < nch ? "," : "");
             }
             fprintf(jf, "  ]\n}\n");
-            fclose(jf);
+            if (zy_close_write(jf, jpath)) return 1;
             printf("sidecar %s\n", jpath);
         }
     }
@@ -570,7 +580,7 @@ static int do_poster_encode(const char *in_wav, const char *out_png, ZephyrParam
                         "  \"segments\": %d,\n  \"duration_secs\": %d,\n  \"png_depth\": %d,\n  \"png_channels\": %d,\n  \"pred\": %d,\n  \"gate_mode\": %d,\n  \"alpha_mode\": %d\n}\n",
                     poster, poster, T, p->duration_secs, p->duration_secs, sr, nch, nseg,
                     nseg * p->duration_secs, p->depth, nch_out, p->pred, p->gate_mode, p->alpha_mode);
-            fclose(jf);
+            if (zy_close_write(jf, jpath)) return 1;
         }
     }
     printf("poster-encoded %ds (%d segs x %dch) -> %s (%dx%d, tile %d)\n",
@@ -747,7 +757,7 @@ static int do_refstrip(const char *out_png, ZephyrParams *p)
         for (int tok = 0; tok < 6; ++tok) fprintf(jf, "%s\"%s\"", tok ? ", " : "", REF_TOKENS[tok]);
         fprintf(jf, "],\n  \"gate\": %d, \"depth\": %d, \"token_dur_s\": 2, \"sr\": %d,\n  \"legend\": \"cells left-to-right in tokens order; same pipeline (gate/depth) as companion poster\"\n}\n",
                 p->gate_mode, p->depth, sr);
-        fclose(jf);
+        if (zy_close_write(jf, jpath)) return 1;
     }
     printf("refstrip -> %s (+ %s)\n", out_png, jpath);
     return 0;
@@ -1201,9 +1211,10 @@ static int do_gaad_shapes_encode(const char *in_wav, const char *out_png, Zephyr
             for (int j = 0; j < K; ++j) free(accs[j]);
             free(accs);
         }
-        fclose(jf); jf = NULL;
+        if (zy_close_write(jf, jpath)) return 1;
+        jf = NULL;
     }
-    if (jf) { fprintf(jf, "  ]\n}\n"); fclose(jf); }
+    if (jf) { fprintf(jf, "  ]\n}\n"); if (zy_close_write(jf, jpath)) return 1; }
     free(ch); free(tile);
     /* fractal redundancy: paste a miniature of the WHOLE canvas into the
        smallest leaf (self-similar embedding; per-tile files stay exact) */
@@ -2858,7 +2869,7 @@ static int do_quat_encode(const char *in_wav, const char *out_png, ZephyrParams 
     { /* quat PNGs carry no header: sidecar records sr/duration (row89 audit) */
       char jp[1200]; snprintf(jp, sizeof jp, "%s.quat.json", out_png);
       FILE *jf = fopen(jp, "w");
-      if (jf) { fprintf(jf, "{\n  \"sample_rate\": %d,\n  \"duration_secs\": %d,\n  \"frames\": %zu\n}\n", sr, p->duration_secs, want); fclose(jf); }
+      if (jf) { fprintf(jf, "{\n  \"sample_rate\": %d,\n  \"duration_secs\": %d,\n  \"frames\": %zu\n}\n", sr, p->duration_secs, want); zy_close_write(jf, jp); }
     }
     printf("quat-encoded -> %s (%dx%d RGBA16)\n", out_png, W, H);
     return 0;
