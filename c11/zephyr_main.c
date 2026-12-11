@@ -2082,7 +2082,7 @@ hull_done:;
            score by predicted-mid agreement with clusters; accept only a
            decisive improvement. Engages only when 1..3 mids match (0 =
            pre-mid-finder poster, 4 = quad already consistent). */
-        double mids_p[4][2] = {{CW / 2.0, pc[0][1]}, {CW / 2.0, pc[2][1]}, {pc[0][0], CH / 2.0}, {pc[1][0], CH / 2.0}};
+        double mids_p[520][2] = {{CW / 2.0, pc[0][1]}, {CW / 2.0, pc[2][1]}, {pc[0][0], CH / 2.0}, {pc[1][0], CH / 2.0}};
         double mtol = 0.05 * (pw + ph) * 0.5;
         for (int round = 0; round < 2; ++round) {
             /* score current fp */
@@ -2181,7 +2181,7 @@ hull_done:;
            (0 matches -> corner homography unchanged). A completed (guessed)
            corner thus gets outvoted by real mid anchors. */
         double mids_p[4][2] = {{CW / 2.0, pc[0][1]}, {CW / 2.0, pc[2][1]}, {pc[0][0], CH / 2.0}, {pc[1][0], CH / 2.0}};
-        double mids_f[4][2]; int nmid = 0;
+        double mids_f[520][2]; int nmid = 0;
         double mtol = 0.05 * (pw + ph) * 0.5;
         for (int mi = 0; mi < 4; ++mi) {
             double den = hv[6] * mids_p[mi][0] + hv[7] * mids_p[mi][1] + 1.0;
