@@ -21,7 +21,7 @@
 
 static float clampf(float x, float a, float b) { return x < a ? a : (x > b ? b : x); }
 
-static void *xmalloc(size_t n) { return malloc(n ? n : 1); }
+static void *xmalloc(size_t n) { void *p = malloc(n ? n : 1); if (!p) { fprintf(stderr, "xmalloc: out of memory (%zu bytes)\n", n); exit(1); } return p; }
 
 /* ---------------- FFT (iterative radix-2) ---------------- */
 
@@ -29,12 +29,20 @@ static void *xmalloc(size_t n) { return malloc(n ? n : 1); }
    Replaces both the bit-reversal walk and the multiplicative twiddle
    recurrence (2 saved mults/butterfly, no recurrence drift). */
 typedef struct { int n; int *rev; float *ct, *st; } ZFFT;
-static ZFFT zy_fftc[8];
+static ZFFT *zy_fftc = 0;
+static int zy_fftc_n = 0, zy_fftc_cap = 0;
 static const ZFFT *zy_fft_tab(int n)
 {
-    for (int s = 0; s < 8; ++s) if (zy_fftc[s].n == n) return &zy_fftc[s];
-    for (int s = 0; s < 8; ++s) {
+    for (int s = 0; s < zy_fftc_n; ++s) if (zy_fftc[s].n == n) return &zy_fftc[s];
+    if (zy_fftc_n == zy_fftc_cap) { /* growable cache: fixed 8 silently lost the no-drift property (audit #6) */
+        zy_fftc_cap = zy_fftc_cap ? zy_fftc_cap * 2 : 8;
+        zy_fftc = (ZFFT *)realloc(zy_fftc, sizeof(ZFFT) * (size_t)zy_fftc_cap);
+        if (!zy_fftc) return 0;
+        for (int s = zy_fftc_n; s < zy_fftc_cap; ++s) zy_fftc[s].n = 0;
+    }
+    for (int s = 0; s < zy_fftc_cap; ++s) {
         if (zy_fftc[s].n == 0) {
+            if (s >= zy_fftc_n) zy_fftc_n = s + 1;
             ZFFT *T = &zy_fftc[s];
             T->n = n;
             T->rev = (int *)xmalloc(sizeof(int) * (size_t)n);
@@ -730,19 +738,28 @@ static float cividis_invert(float r, float g, float b)
 static int zy_hdr_bw(int res) { return res >= 512 ? 16 : (res >= 256 ? 8 : 4); }
 static int zy_hdr_misc_blk(int res) { return res >= 512 ? 30 : 20; }
 
+/* v4 header: vals[5] is an index into this standard-rate table (the v2/v3
+   sr/1000 rule truncated 44100 -> 44000: every non-48k decode played at the
+   wrong speed, measured in the row89 audit). Index 255 = legacy /1000. */
+static const int zy_sr_table[16] = {8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000, 88200, 96000, 176400, 192000, 0, 0, 0};
+int zephyr_sr_index(int sr) { for (int i = 0; zy_sr_table[i]; ++i) if (zy_sr_table[i] == sr) return i; return -1; }
+static int zy_sr_from_index(int idx) { return (idx >= 0 && idx < 16 && zy_sr_table[idx]) ? zy_sr_table[idx] : idx * 1000; }
+
 static void header_write(uint16_t *rgb, int w, int nch, float maxv, const ZephyrParams *p, int nbands,
                          const float *basin_peaks_db)
 {
     int v3 = (p->depth == 16 || p->channels >= 4 || p->pred || p->alpha_mode || p->gate_mode);
+    int sri = zephyr_sr_index(p->sample_rate);
+    int v4 = sri >= 0; /* standard rate: exact sr via index (v4 layout == v3 + vals[5] index) */
     int basin = (p->gate_mode & 4) && basin_peaks_db;
     int nb2 = v3 ? (basin ? 11 + nbands : 11) : 10;
     uint16_t vals[27];
     float sc = maxv / 255.0f;
     vals[0] = (uint16_t)('Z' * sc + 0.5f); vals[1] = (uint16_t)('H' * sc + 0.5f);
-    vals[2] = (uint16_t)((v3 ? 3 : 2) * sc + 0.5f);
+    vals[2] = (uint16_t)((v4 ? 4 : (v3 ? 3 : 2)) * sc + 0.5f);
     vals[3] = (uint16_t)(((p->res / 16) & 0xFF) * sc + 0.5f);
     vals[4] = (uint16_t)((((p->res / 16) >> 8) & 0xFF) * sc + 0.5f);
-    vals[5] = (uint16_t)((p->sample_rate / 1000) * sc + 0.5f);
+    vals[5] = (uint16_t)(((v4 ? sri : p->sample_rate / 1000)) * sc + 0.5f);
     vals[6] = (uint16_t)((p->n_fft / 256) * sc + 0.5f);
     vals[7] = (uint16_t)(p->duration_secs * sc + 0.5f);
     vals[8] = (uint16_t)(nbands * sc + 0.5f);
@@ -792,7 +809,7 @@ static int header_read(const uint16_t *rgb, int w, int nch, float maxv, ZephyrPa
                 sum += (float)rgb[((size_t)yy * w + blk * hbw + xx) * (size_t)nch];
         vals[blk] = (uint16_t)(sum / (ZY_HEADER_H * hbw) / sc + 0.5f);
     }
-    if (vals[0] != 'Z' || vals[1] != 'H' || (vals[2] != 2 && vals[2] != 3)) return 0;
+    if (vals[0] != 'Z' || vals[1] != 'H' || (vals[2] != 2 && vals[2] != 3 && vals[2] != 4)) return 0;
     int misc31 = 0;
     if (w >= 128) {
         float sum = 0.0f;
@@ -802,7 +819,7 @@ static int header_read(const uint16_t *rgb, int w, int nch, float maxv, ZephyrPa
                 sum += (float)rgb[((size_t)yy * w + mblk + xx) * (size_t)nch];
         misc31 = (int)(sum / (ZY_HEADER_H * hbw) / sc + 0.5f); /* bit7=bc128 bit6=yc256 bit5=blk8-512 */
     }
-    int nb2 = (vals[2] == 3) ? 11 : 10;
+    int nb2 = (vals[2] >= 3) ? 11 : 10;
     for (int blk = 3; blk < nb2; ++blk) {
         float sum = 0.0f;
         for (int yy = 0; yy < ZY_HEADER_H; ++yy)
@@ -811,12 +828,12 @@ static int header_read(const uint16_t *rgb, int w, int nch, float maxv, ZephyrPa
         vals[blk] = (uint16_t)(sum / (ZY_HEADER_H * hbw) / sc + 0.5f);
     }
     p->res = ((int)vals[3] | ((int)vals[4] << 8)) * 16;
-    p->sample_rate = vals[5] * 1000;
+    p->sample_rate = (vals[2] == 4) ? zy_sr_from_index(vals[5]) : vals[5] * 1000;
     p->n_fft = vals[6] * 256;
     p->duration_secs = vals[7];
     p->legacy = vals[9] & 1;
     p->gl_iters = (vals[9] >> 4) & 0xF;
-    if (vals[2] == 3) {
+    if (vals[2] >= 3) {
         int f2 = vals[10];
         p->depth = (f2 & 1) ? 16 : 8;
         p->pred = (f2 & 2) ? 1 : 0;
@@ -1335,14 +1352,19 @@ static int encode_core(const ZephyrParams *p_in, const float *samples, size_t n,
                 float fpeak = 0.0f;
                 for (int f = 2; f + 2 < frames; ++f) if (flux[f] > fpeak) fpeak = flux[f];
                 if (getenv("ZY_DEBUG_FLUX")) {
+                    /* diagnostic only: MUST NOT mutate flux[] (the old code
+                       erased the top-12 onsets from the rendered tile) */
+                    float *fc = (float *)xmalloc(sizeof(float) * (size_t)frames);
+                    memcpy(fc, flux, sizeof(float) * (size_t)frames);
                     fprintf(stderr, "FLUX fmax=%.3f fpeak=%.3f frames=%d top:", fmax, fpeak, frames);
                     for (int k = 0; k < 12; ++k) {
                         int bi = -1; float bv = -1.0f;
-                        for (int f = 2; f + 2 < frames; ++f) if (flux[f] > bv) { bv = flux[f]; bi = f; }
+                        for (int f = 2; f + 2 < frames; ++f) if (fc[f] > bv) { bv = fc[f]; bi = f; }
                         if (bi < 0) break;
                         fprintf(stderr, " %d:%.0f", bi, bv);
-                        flux[bi] = -1.0f;
+                        fc[bi] = -1.0f;
                     }
+                    free(fc);
                     fprintf(stderr, "\n");
                 }
                 int ytop = p.res - chroma_h, ybot = p.res - 6;
@@ -1845,9 +1867,28 @@ size_t zephyr_tile_samples(const uint16_t *rgb, int w, int nch, float maxv)
         vals[i] = (uint16_t)(sum / (ZY_HEADER_H * hbw) / maxv * 255.0f + 0.5f);
     }
     if (vals[0] != 90 || vals[1] != 72) return 0; /* 'Z','H' */
-    size_t sr = vals[5] ? (size_t)vals[5] * 1000 : 48000;
+    size_t sr = vals[5] ? (size_t)((vals[2] == 4) ? zy_sr_from_index(vals[5]) : vals[5] * 1000) : 48000;
     size_t dur = vals[7] ? vals[7] : 4;
     return sr * dur;
+}
+
+int zephyr_tile_sr(const uint16_t *rgb, int w, int nch, float maxv)
+{
+    /* header sample rate of a tile (0 if unreadable): decode paths must write
+       WAVs at the TILE's rate, not CLI defaults (row89 audit bug) */
+    if (!rgb || w < 16 || nch < 1) return 0;
+    int hbw = zy_hdr_bw(w);
+    uint16_t vals[8];
+    for (int i = 0; i < 8; ++i) {
+        float sum = 0.0f;
+        for (int yy = 0; yy < ZY_HEADER_H; ++yy)
+            for (int xx = 0; xx < hbw; ++xx)
+                sum += (float)rgb[((size_t)yy * w + i * hbw + xx) * (size_t)nch];
+        vals[i] = (uint16_t)(sum / (ZY_HEADER_H * hbw) / maxv * 255.0f + 0.5f);
+    }
+    if (vals[0] != 90 || vals[1] != 72) return 0;
+    if (vals[2] == 4) return zy_sr_from_index(vals[5]);
+    return vals[5] ? vals[5] * 1000 : 48000;
 }
 
 int zephyr_decode_gen(const ZephyrParams *p, const uint16_t *px, float *samples_out)

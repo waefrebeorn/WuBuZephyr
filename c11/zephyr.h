@@ -64,6 +64,8 @@ int zephyr_encode_gen(const ZephyrParams *p, const float *samples, size_t n,
                       uint16_t *out);
 int zephyr_decode_gen(const ZephyrParams *p, const uint16_t *px, float *samples_out);
 size_t zephyr_tile_samples(const uint16_t *rgb, int w, int nch, float maxv);
+int zephyr_tile_sr(const uint16_t *rgb, int w, int nch, float maxv);
+int zephyr_sr_index(int sr); /* standard-rate table index or -1 (header v4) */
 int zephyr_encode_quat(const ZephyrParams *p, const float *chL, const float *chR,
                        size_t n, uint16_t *out_rgba16, int *W, int *H);
 int zephyr_decode_quat(const ZephyrParams *p, const uint16_t *rgba16, int W, int H,

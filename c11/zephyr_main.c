@@ -152,6 +152,12 @@ static int do_encode_mono(const char *in_wav, const char *out_png, ZephyrParams 
     float *ch; int nch, sr; size_t frames;
     if (zephyr_wav_read(in_wav, &ch, &nch, &sr, &frames)) { fprintf(stderr, "cannot read %s\n", in_wav); return 1; }
     p->sample_rate = sr;
+    /* header duration must describe the samples actually encoded: with the
+       CLI default (4s) a 74s input decoded time-compressed into 4s (row89
+       audit). Longer input wins over --dur, with a warning. */
+    { int need = (int)((frames + (size_t)sr - 1) / (size_t)sr);
+      if (need > p->duration_secs) { fprintf(stderr, "warning: input is %ds, --dur %ds would time-compress it; using %ds (use gaad-shapes for long files)\n", need, p->duration_secs, need); p->duration_secs = need; }
+      if (p->duration_secs > 255) { fprintf(stderr, "encode: %ds exceeds single-tile header duration (255s max); use gaad-shapes\n", p->duration_secs); free(ch); return 1; } }
     if (nch > 1) fprintf(stderr, "warning: mono encode uses channel 0 only (use atmos-encode for %dch)\n", nch);
     int nch_out = p->channels >= 4 ? 4 : 3;
     uint16_t *rgb = (uint16_t *)malloc(sizeof(uint16_t) * (size_t)p->res * p->res * (size_t)nch_out);
@@ -176,6 +182,7 @@ static int do_decode_mono(const char *in_png, const char *out_wav, ZephyrParams 
     float maxv = png_depth == 16 ? 65535.0f : 255.0f;
     size_t frames = zephyr_tile_samples(rgb, w, png_nch, maxv);
     if (!frames) frames = (size_t)p->sample_rate * (size_t)p->duration_secs;
+    { int tsr = zephyr_tile_sr(rgb, w, png_nch, maxv); if (tsr > 0) p->sample_rate = tsr; } /* tile header wins over CLI default (row89) */
     float *y = (float *)malloc(sizeof(float) * frames);
     if (!y) { free(rgb); return 1; }
     int rc = zephyr_decode_gen(p, rgb, y);
@@ -1182,6 +1189,35 @@ static int do_rectify(const char *photo_path, const char *out_png, const char *s
         if (acc >= t60) { p60 = b; break; }
     }
     float thr = ((p5 + p60) * 0.5f) / 255.0f;
+    if (getenv("ZY_RECTIFY_BLUR")) {
+        /* halftone descreen: 3x3 box low-pass kills print-screen moire
+           before thresholding (audit #12; Purdue descreening lit) */
+        float *lb = malloc(sizeof(float) * (size_t)pw * ph);
+        if (lb) {
+            for (int y = 0; y < ph; ++y) for (int x = 0; x < pw; ++x) {
+                float s = 0; int cn = 0;
+                for (int dy2 = -1; dy2 <= 1; ++dy2) for (int dx2 = -1; dx2 <= 1; ++dx2) {
+                    int xx = x + dx2, yy = y + dy2;
+                    if (xx >= 0 && xx < pw && yy >= 0 && yy < ph) { s += lum[(size_t)yy * pw + xx]; cn++; }
+                }
+                lb[(size_t)y * pw + x] = s / cn;
+            }
+            memcpy(lum, lb, sizeof(float) * (size_t)pw * ph); free(lb);
+            memset(hist, 0, sizeof hist);
+            for (size_t i = 0; i < (size_t)pw * ph; ++i) { int bb = (int)(lum[i] * 255.0f); if (bb > 255) bb = 255; hist[bb]++; }
+            unsigned acc2 = 0; int seen52 = 0;
+            for (int b = 0; b < 256; ++b) {
+                acc2 += hist[b];
+                if (!seen52 && acc2 >= t5) { p5 = b; seen52 = 1; }
+                if (acc2 >= t60) { p60 = b; break; }
+            }
+            thr = ((p5 + p60) * 0.5f) / 255.0f;
+        }
+    }
+    /* Otsu was tried here and REVERTED (audit #11): photo histograms are
+       trimodal (bg/poster-white/dark content), Otsu rides to ~p60 and
+       finder detection explodes (759 candidates, wrong quadrants on sim1).
+       The p5/p60 midpoint measured correct on every sim; keep it. */
     ZyCand *cands = NULL; size_t nc = 0, ccap = 0;
     int *runs = malloc(sizeof(int) * (pw + 2));
     for (int y = 0; y < ph; y += 2) {
@@ -1404,7 +1440,7 @@ static void gaad_repair_header(uint16_t *tile, int res, int pnch, float maxv, in
     vals[0] = 'Z'; vals[1] = 'H';
     if (vals[2] != 2 && vals[2] != 3) vals[2] = 3;
     vals[3] = (res / 16) & 0xFF; vals[4] = ((res / 16) >> 8) & 0xFF;
-    vals[5] = sr / 1000;
+    { int sri = zephyr_sr_index(sr); vals[5] = sri >= 0 ? sri : sr / 1000; } /* v4 index form (audit #1) */
     if (vals[6] != 1 && vals[6] != 2 && vals[6] != 4 && vals[6] != 8 && vals[6] != 16) vals[6] = 8;
     if (dur_s > 0) vals[7] = dur_s;
     if (vals[7] < 1 || vals[7] > 3600) vals[7] = dur_s > 0 ? dur_s : 4;
@@ -1477,6 +1513,7 @@ static int gaad_try_exact(const char *poster_png, const char *cur, size_t olen, 
     size_t nl = (size_t)(hq - hk);
     if (nl == 0 || nl >= sizeof name) return -1;
     memcpy(name, hk, nl); name[nl] = 0;
+    { const char *bs = strrchr(name, '/'); if (bs) memmove(name, bs + 1, strlen(bs + 1) + 1); } /* basename only: sidecar must not escape poster dir (audit #7) */
     char path[1024];
     const char *slash = strrchr(poster_png, '/');
     if (slash) {
@@ -1585,7 +1622,7 @@ static int do_gaad_decode(const char *poster_png, const char *out_wav, int gl_it
             expb[ne++] = (GaadExpBlk){1, (float)'H'};
             expb[ne++] = (GaadExpBlk){3, (float)((res / 16) & 0xFF)};
             expb[ne++] = (GaadExpBlk){4, (float)((res / 16) >> 8)};
-            expb[ne++] = (GaadExpBlk){5, (float)(sr / 1000)};
+            { int sri = zephyr_sr_index(sr); expb[ne++] = (GaadExpBlk){5, (float)(sri >= 0 ? sri : sr / 1000)}; }
             if (dur_s > 0) expb[ne++] = (GaadExpBlk){7, (float)dur_s};
             if (gate >= 0) {
                 expb[ne++] = (GaadExpBlk){9, (float)(((gate & 16) ? 2 : 0) | ((gate & 32) ? 8 : 0) | ((gate & 64) ? 4 : 0))};
@@ -1596,9 +1633,11 @@ static int do_gaad_decode(const char *poster_png, const char *out_wav, int gl_it
                 expb[ne++] = (GaadExpBlk){(res >= 512 ? 30 : 20), (float)miscv};
             }
             {   /* basin peak blocks from sidecar */
-                const char *pk = strstr(cur, "\"peaks\": [");
+                const char *pk = strstr(cur, "\"peaks\"");
                 if (pk && (size_t)(pk - cur) < olen) {
-                    const char *pp = pk + strlen("\"peaks\": [");
+                    const char *pp = pk + strlen("\"peaks\"");
+                    while (*pp && *pp != '[') ++pp; /* tolerant: any spacing before [ */
+                    if (*pp == '[') ++pp;
                     int kk = 0;
                     while (kk < 16 && ne < 40 && *pp && *pp != ']') {
                         char *ep = NULL;
@@ -1618,12 +1657,13 @@ static int do_gaad_decode(const char *poster_png, const char *out_wav, int gl_it
             double best_sc = gaad_hdr_score(canvas, pw, ph, pnch, sc, expb, ne, rx, ry, 0, 0, bwpx, bhpx);
             double base_sc = best_sc;
             int bdx = 0, bdy = 0;
-            for (int dy = -range; dy <= range; dy += 2)
+            int align_ok = (rw >= 4 * hbw && rh >= 64); /* sub-header rects: score is meaningless, shifts would be spurious (audit #9) */
+            for (int dy = -range; align_ok && dy <= range; dy += 2)
                 for (int dx = -range; dx <= range; dx += 2) {
                     double s2 = gaad_hdr_score(canvas, pw, ph, pnch, sc, expb, ne, rx, ry, dx, dy, bwpx, bhpx);
                     if (s2 < best_sc) { best_sc = s2; bdx = dx; bdy = dy; }
                 }
-            for (int dy = bdy - 1; dy <= bdy + 1; ++dy)
+            for (int dy = bdy - 1; align_ok && dy <= bdy + 1; ++dy)
                 for (int dx = bdx - 1; dx <= bdx + 1; ++dx) {
                     if (dx < -range || dx > range || dy < -range || dy > range) continue;
                     double s2 = gaad_hdr_score(canvas, pw, ph, pnch, sc, expb, ne, rx, ry, dx, dy, bwpx, bhpx);
@@ -1673,9 +1713,11 @@ static int do_gaad_decode(const char *poster_png, const char *out_wav, int gl_it
             }
         }
         int tpeaks[16]; int ntp = 0;
-        const char *pk = strstr(cur, "\"peaks\": [");
+        const char *pk = strstr(cur, "\"peaks\"");
         if (pk && (size_t)(pk - cur) < olen) {
-            const char *pp = pk + strlen("\"peaks\": [");
+            const char *pp = pk + strlen("\"peaks\"");
+            while (*pp && *pp != '[') ++pp; /* tolerant: any spacing before [ */
+            if (*pp == '[') ++pp;
             while (ntp < 16 && *pp && *pp != ']') {
                 char *ep = NULL;
                 long v = strtol(pp, &ep, 10);
@@ -1727,6 +1769,8 @@ static int do_quat_encode(const char *in_wav, const char *out_png, ZephyrParams 
     if (zephyr_wav_read(in_wav, &ch, &nch, &sr, &frames)) { fprintf(stderr, "cannot read %s\n", in_wav); return 1; }
     if (nch < 2) { fprintf(stderr, "quat-encode needs stereo input\n"); free(ch); return 1; }
     p->sample_rate = sr;
+    { int need = (int)((frames + (size_t)sr - 1) / (size_t)sr);
+      if (need > p->duration_secs) { fprintf(stderr, "warning: input is %ds, --dur %ds would truncate; using %ds\n", need, p->duration_secs, need); p->duration_secs = need; } }
     /* tile duration: use p->duration_secs worth of samples (pad/truncate) */
     size_t want = (size_t)sr * (size_t)p->duration_secs;
     float *L = (float *)calloc(want, sizeof(float)), *R = (float *)calloc(want, sizeof(float));
@@ -1744,6 +1788,11 @@ static int do_quat_encode(const char *in_wav, const char *out_png, ZephyrParams 
     rc = zephyr_png_write_gen(out_png, img, W, H, 4, 16);
     free(img);
     if (rc) { fprintf(stderr, "cannot write %s\n", out_png); return 1; }
+    { /* quat PNGs carry no header: sidecar records sr/duration (row89 audit) */
+      char jp[1200]; snprintf(jp, sizeof jp, "%s.quat.json", out_png);
+      FILE *jf = fopen(jp, "w");
+      if (jf) { fprintf(jf, "{\n  \"sample_rate\": %d,\n  \"duration_secs\": %d,\n  \"frames\": %zu\n}\n", sr, p->duration_secs, want); fclose(jf); }
+    }
     printf("quat-encoded -> %s (%dx%d RGBA16)\n", out_png, W, H);
     return 0;
 }
@@ -1753,6 +1802,15 @@ static int do_quat_decode(const char *in_png, const char *out_wav, ZephyrParams 
     uint16_t *img; int W, H, nch, depth;
     if (zephyr_png_read_gen(in_png, &img, &W, &H, &nch, &depth)) { fprintf(stderr, "cannot read %s\n", in_png); return 1; }
     if (nch != 4 || depth != 16) { fprintf(stderr, "quat-decode needs RGBA16\n"); free(img); return 1; }
+    { /* sidecar (quat-encode) wins over CLI defaults when present */
+      char jp[1200]; snprintf(jp, sizeof jp, "%s.quat.json", in_png);
+      FILE *jf = fopen(jp, "r");
+      if (jf) { char buf[1024]; size_t rd = fread(buf, 1, sizeof buf - 1, jf); fclose(jf); buf[rd] = 0;
+        const char *q;
+        if ((q = strstr(buf, "\"sample_rate\""))) { int v = atoi(strchr(q, ':') + 1); if (v > 0) p->sample_rate = v; }
+        if ((q = strstr(buf, "\"duration_secs\""))) { int v = atoi(strchr(q, ':') + 1); if (v > 0) p->duration_secs = v; }
+      }
+    }
     size_t n = (size_t)p->sample_rate * (size_t)p->duration_secs;
     float *L = (float *)malloc(sizeof(float) * n), *R = (float *)malloc(sizeof(float) * n);
     if (!L || !R) { free(img); free(L); free(R); return 1; }
