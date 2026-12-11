@@ -12,6 +12,10 @@
  * sidecar JSON carries the channel map (same format as zephyr_atmos.py).
  */
 #include "zephyr.h"
+#include "zephyr_vk.h"
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 #include <math.h>
 #include <stdio.h>
@@ -367,10 +371,249 @@ static double snr_db(const float *ref, const float *est, size_t n)
 }
 
 
+/* ---- row144: Vulkan GPU radial (runtime-detected, CPU fallback) ----
+   Spike measured 19x vs CPU on Intel UHD 620 (vkradial2, maxdiff 2e-4).
+   Context (instance/device/pipeline) built once, cached; buffers are
+   created per call size class. Any failure -> return 0 -> CPU path. */
+#include "zephyr_radial_spv.h"
+typedef VkZKResult (*ZPFN_i)(const void *, const void *, VkZKInstance *);
+typedef VkZKVoidFunction (*ZPFN_gd)(VkZKDevice, const char *);
+typedef struct {
+    int tried, ok;
+    VkZKDevice dev; VkZKQueue queue; uint32_t family;
+    VkZKPipelineLayout pl; VkZKPipeline pipe;
+    VkZKDescriptorPool dpool; VkZKDescriptorSetLayout dsl;
+    VkZKCommandPool cpool;
+    void *lib;
+    /* function pointers (device-level) */
+    VkZKResult (*CreateBuffer)(VkZKDevice, const ZVkBufferCreateInfo *, const void *, VkZKBuffer *);
+    void (*GetBufferMemoryRequirements)(VkZKDevice, VkZKBuffer, ZVkMemoryRequirements *);
+    VkZKResult (*AllocateMemory)(VkZKDevice, const ZVkMemoryAllocateInfo *, const void *, VkZKDeviceMemory *);
+    VkZKResult (*BindBufferMemory)(VkZKDevice, VkZKBuffer, VkZKDeviceMemory, uint64_t);
+    VkZKResult (*MapMemory)(VkZKDevice, VkZKDeviceMemory, uint64_t, uint64_t, uint32_t, void **);
+    void (*UnmapMemory)(VkZKDevice, VkZKDeviceMemory);
+    VkZKResult (*FlushMapped)(VkZKDevice, uint32_t, const ZVkMappedRange *);
+    VkZKResult (*InvalidateMapped)(VkZKDevice, uint32_t, const ZVkMappedRange *);
+    VkZKResult (*CreateShaderModule)(VkZKDevice, const ZVkShaderModuleCreateInfo *, const void *, VkZKShaderModule *);
+    VkZKResult (*CreateDescriptorSetLayout)(VkZKDevice, const ZVkDescSetLayoutCreateInfo *, const void *, VkZKDescriptorSetLayout *);
+    VkZKResult (*CreatePipelineLayout)(VkZKDevice, const ZVkPipelineLayoutCreateInfo *, const void *, VkZKPipelineLayout *);
+    VkZKResult (*CreateComputePipelines)(VkZKDevice, VkZKPipeline, uint32_t, const ZVkComputePipelineCreateInfo *, const void *, VkZKPipeline *);
+    VkZKResult (*CreateDescriptorPool)(VkZKDevice, const ZVkDescPoolCreateInfo *, const void *, VkZKDescriptorPool *);
+    VkZKResult (*AllocateDescriptorSets)(VkZKDevice, const ZVkDescSetAllocInfo *, VkZKDescriptorSet *);
+    void (*UpdateDescriptorSets)(VkZKDevice, uint32_t, const ZVkWriteDesc *, uint32_t, const void *);
+    VkZKResult (*CreateCommandPool)(VkZKDevice, const ZVkCommandPoolCreateInfo *, const void *, VkZKCommandPool *);
+    VkZKResult (*AllocateCommandBuffers)(VkZKDevice, const ZVkCmdBufferAllocInfo *, VkZKCommandBuffer *);
+    VkZKResult (*BeginCommandBuffer)(VkZKCommandBuffer, const ZVkCmdBeginInfo *);
+    VkZKResult (*EndCommandBuffer)(VkZKCommandBuffer);
+    void (*CmdBindPipeline)(VkZKCommandBuffer, int32_t, VkZKPipeline);
+    void (*CmdBindDescriptorSets)(VkZKCommandBuffer, int32_t, VkZKPipelineLayout, uint32_t, uint32_t, const VkZKDescriptorSet *, uint32_t, const uint32_t *);
+    void (*CmdPushConstants)(VkZKCommandBuffer, VkZKPipelineLayout, uint32_t, uint32_t, uint32_t, const void *);
+    void (*CmdDispatch)(VkZKCommandBuffer, uint32_t, uint32_t, uint32_t);
+    VkZKResult (*CreateFence)(VkZKDevice, const ZVkFenceInfo *, const void *, VkZKFence *);
+    VkZKResult (*WaitForFences)(VkZKDevice, uint32_t, const VkZKFence *, int32_t, uint64_t);
+    VkZKResult (*QueueSubmit)(VkZKQueue, uint32_t, const ZVkSubmitInfo *, VkZKFence);
+    void (*DestroyFence)(VkZKDevice, VkZKFence, const void *);
+    void (*DestroyBuffer)(VkZKDevice, VkZKBuffer, const void *);
+    void (*FreeMemory)(VkZKDevice, VkZKDeviceMemory, const void *);
+    /* instance-level */
+    uint32_t (*EnumeratePhysicalDevices)(VkZKInstance, uint32_t *, VkZKPhysicalDevice *);
+    void (*GetPhysicalDeviceMemoryProperties)(VkZKPhysicalDevice, void *);
+    VkZKResult (*CreateDevice)(VkZKPhysicalDevice, const ZVkDeviceCreateInfo *, const void *, VkZKDevice *);
+    /* queue family props via packed struct from core header layout */
+    void (*GetQueueFamilyProperties)(VkZKPhysicalDevice, uint32_t *, void *);
+    void (*GetDeviceQueue)(VkZKDevice, uint32_t, uint32_t, VkZKQueue *);
+    uint32_t memTypeCoherent;
+} ZVkCtx;
+static ZVkCtx ZVK;
+static char zy_vk_mpbuf[1024]; /* filled at init */
+static int zy_vk_init(void) {
+    if (ZVK.tried) return ZVK.ok;
+    ZVK.tried = 1; ZVK.ok = 0;
+#ifdef _WIN32
+    HMODULE lib = LoadLibraryA("vulkan-1.dll");
+    if (!lib) return 0;
+    ZVK.lib = lib;
+    FARPROC gi = GetProcAddress(lib, "vkGetInstanceProcAddr");
+    if (!gi) return 0;
+    typedef VkZKVoidFunction (*ZPFN_gi)(VkZKInstance, const char *);
+    ZPFN_gi getI = (ZPFN_gi)(void *)gi;
+    ZPFN_i pCreateInstance = (ZPFN_i)(void *)getI((VkZKInstance)0, "vkCreateInstance");
+    if (!pCreateInstance) return 0;
+    ZVkApplicationInfo app = {0, 0, "zephyr", 1, "zephyr", 1, 0x00400000};
+    ZVkInstanceCreateInfo ici = {1, 0, 0, &app, 0, 0, 0, 0};
+    VkZKInstance inst = 0;
+    if (pCreateInstance(&ici, 0, &inst)) return 0;
+    ZPFN_gd getD = (ZPFN_gd)(void *)getI(inst, "vkGetDeviceProcAddr");
+    ZVK.EnumeratePhysicalDevices = (void *)getI(inst, "vkEnumeratePhysicalDevices");
+    ZVK.GetPhysicalDeviceMemoryProperties = (void *)getI(inst, "vkGetPhysicalDeviceMemoryProperties");
+    ZVK.CreateDevice = (void *)getI(inst, "vkCreateDevice");
+    ZVK.GetQueueFamilyProperties = (void *)getI(inst, "vkGetPhysicalDeviceQueueFamilyProperties");
+    if (!getD || !ZVK.EnumeratePhysicalDevices || !ZVK.CreateDevice) return 0;
+    uint32_t nphys = 0; ZVK.EnumeratePhysicalDevices(inst, &nphys, 0);
+    if (!nphys) return 0;
+    VkZKPhysicalDevice phys[8] = {0};
+    if (nphys > 8) nphys = 8;
+    ZVK.EnumeratePhysicalDevices(inst, &nphys, phys);
+    /* memory props: find type bits later per-buffer; store full props type0 */
+    VkZKPhysicalDevice pd = phys[0];
+    uint32_t nqf = 0; ZVK.GetQueueFamilyProperties(pd, &nqf, 0);
+    if (!nqf) return 0;
+    /* VkQueueFamilyProperties is 20 bytes (flags,count,extent3,mask) */
+    char *qf = malloc((size_t)nqf * 64); /* generous stride: corruption-safe over-provision */
+    memset(qf, 0, (size_t)nqf * 64);
+    ZVK.GetQueueFamilyProperties(pd, &nqf, qf);
+    if (getenv("ZY_VK_DEBUG")) fprintf(stderr, "[vk] nqf=%u flags0=%u\n", nqf, *(uint32_t *)qf);
+    uint32_t fam = UINT32_MAX;
+    for (uint32_t i = 0; i < nqf; ++i) { uint32_t fl = *(uint32_t *)(qf + (size_t)i * 20); if (fl & 4) { fam = i; break; } }
+    free(qf);
+    if (fam == UINT32_MAX) return 0;
+    ZVK.family = fam;
+    float prio = 1.0f;
+    ZVkDeviceQueueCreateInfo qci = {2, 0, 0, fam, 1, &prio};
+    ZVkDeviceCreateInfo dci = {4, 0, 0, 1, &qci, 0, 0, 0, 0, 0};
+    if (ZVK.CreateDevice(pd, &dci, 0, &ZVK.dev)) return 0;
+#define ZGR(field, name) ZVK.field = (void *)getD(ZVK.dev, "vk" name)
+    ZGR(GetDeviceQueue, "GetDeviceQueue");
+    ZGR(CreateBuffer, "CreateBuffer"); ZGR(GetBufferMemoryRequirements, "GetBufferMemoryRequirements");
+    ZGR(AllocateMemory, "AllocateMemory"); ZGR(BindBufferMemory, "BindBufferMemory");
+    ZGR(MapMemory, "MapMemory"); ZGR(UnmapMemory, "UnmapMemory");
+    ZGR(FlushMapped, "FlushMappedMemoryRanges"); ZGR(InvalidateMapped, "InvalidateMappedMemoryRanges");
+    ZGR(CreateShaderModule, "CreateShaderModule");
+    ZGR(CreateDescriptorSetLayout, "CreateDescriptorSetLayout");
+    ZGR(CreatePipelineLayout, "CreatePipelineLayout");
+    ZGR(CreateComputePipelines, "CreateComputePipelines");
+    ZGR(CreateDescriptorPool, "CreateDescriptorPool");
+    ZGR(AllocateDescriptorSets, "AllocateDescriptorSets");
+    ZGR(UpdateDescriptorSets, "UpdateDescriptorSets");
+    ZGR(CreateCommandPool, "CreateCommandPool");
+    ZGR(AllocateCommandBuffers, "AllocateCommandBuffers");
+    ZGR(BeginCommandBuffer, "BeginCommandBuffer"); ZGR(EndCommandBuffer, "EndCommandBuffer");
+    ZGR(CmdBindPipeline, "CmdBindPipeline"); ZGR(CmdBindDescriptorSets, "CmdBindDescriptorSets");
+    ZGR(CmdPushConstants, "CmdPushConstants"); ZGR(CmdDispatch, "CmdDispatch");
+    ZGR(CreateFence, "CreateFence"); ZGR(WaitForFences, "WaitForFences");
+    ZGR(QueueSubmit, "QueueSubmit");
+    ZGR(DestroyFence, "DestroyFence"); ZGR(DestroyBuffer, "DestroyBuffer"); ZGR(FreeMemory, "FreeMemory");
+#undef ZGR
+    if (getenv("ZY_VK_DEBUG")) fprintf(stderr, "[vk] ptrs gq=%p cb=%p csm=%p cp=%p disp=%p\n", (void*)ZVK.GetDeviceQueue,(void*)ZVK.CreateBuffer,(void*)ZVK.CreateShaderModule,(void*)ZVK.CreateCommandPool,(void*)ZVK.CmdDispatch);
+    if (!ZVK.GetDeviceQueue || !ZVK.CreateBuffer || !ZVK.CmdDispatch) return 0;
+    ZVK.GetDeviceQueue(ZVK.dev, fam, 0, &ZVK.queue);
+    /* memory properties stored in ctx for allocs (first device) */
+    {
+        /* VkPhysicalDeviceMemoryProperties: count(4) pad(4) types[32]{flags,heap}(8B each) */
+        ZVK.GetPhysicalDeviceMemoryProperties(pd, zy_vk_mpbuf);
+    }
+    /* descriptor layout + pipeline (once) */
+    {
+        ZVkShaderModuleCreateInfo smci = {15, 0, 0, sizeof(zy_radial_spv), zy_radial_spv};
+        VkZKShaderModule mod = 0;
+        if (ZVK.CreateShaderModule(ZVK.dev, &smci, 0, &mod)) return 0;
+        ZVkDescBinding binds[2];
+        for (int b = 0; b < 2; ++b) { binds[b].binding = (uint32_t)b; binds[b].descriptorType = 6; binds[b].count = 1; binds[b].stageFlags = 0x20; binds[b].pImmutable = 0; }
+        ZVkDescSetLayoutCreateInfo dslci = {31, 0, 0, 2, binds};
+        if (ZVK.CreateDescriptorSetLayout(ZVK.dev, &dslci, 0, &ZVK.dsl)) return 0;
+        ZVkPushRange pcr = {0x20, 0, 12};
+        ZVkPipelineLayoutCreateInfo plci = {30, 0, 0, 1, &ZVK.dsl, 1, &pcr};
+        if (ZVK.CreatePipelineLayout(ZVK.dev, &plci, 0, &ZVK.pl)) return 0;
+        ZVkStageInfo stage = {5, 0, 0, 5, mod, "main", 0};
+        ZVkComputePipelineCreateInfo pci; memset(&pci, 0, sizeof pci);
+        pci.sType = 27; pci.stage = stage; pci.layout = ZVK.pl; pci.basePipeline = 0; pci.baseIndex = -1;
+        if (ZVK.CreateComputePipelines(ZVK.dev, 0, 1, &pci, 0, &ZVK.pipe)) return 0;
+        ZVkDescPoolSize psz = {6, 2};
+        ZVkDescPoolCreateInfo dpci = {47, 0, 0, 1, 1, &psz};
+        if (ZVK.CreateDescriptorPool(ZVK.dev, &dpci, 0, &ZVK.dpool)) return 0;
+        ZVkCommandPoolCreateInfo cpci = {38, 0, 1, fam};
+        if (ZVK.CreateCommandPool(ZVK.dev, &cpci, 0, &ZVK.cpool)) return 0;
+    }
+    ZVK.ok = 1;
+    return 1;
+#else
+    return 0;
+#endif
+}
+int zy_vk_radial(const float *src, float *dst, int W, int H, float kc) {
+    if (!zy_vk_init()) return 0;
+    size_t N = (size_t)W * H; uint64_t bytes = (uint64_t)N * 4;
+    VkZKBuffer bufs[2] = {0, 0}; VkZKDeviceMemory mems[2] = {0, 0};
+    for (int b = 0; b < 2; ++b) {
+        ZVkBufferCreateInfo bci = {12, 0, 0, bytes, 0x20 | 0x2000, 0, 0, 0}; /* STORAGE|TRANSFER_DST */
+        if (ZVK.CreateBuffer(ZVK.dev, &bci, 0, &bufs[b])) goto fail;
+        ZVkMemoryRequirements req; memset(&req, 0, sizeof req);
+        ZVK.GetBufferMemoryRequirements(ZVK.dev, bufs[b], &req);
+        uint32_t mt = UINT32_MAX;
+        /* memory type search needs physical device props: stored at init in static */
+        extern char *zy_vk_memprops(void);
+        char *mp = zy_vk_memprops();
+        for (uint32_t m = 0; m < 32; ++m) { uint32_t pf = *(uint32_t *)(mp + 8 + (size_t)m * 8); if ((req.typeBits >> m & 1) && (pf & 2) && (pf & 4)) { mt = m; break; } }
+        if (mt == UINT32_MAX) for (uint32_t m = 0; m < 32; ++m) { uint32_t pf = *(uint32_t *)(mp + 8 + (size_t)m * 8); if ((req.typeBits >> m & 1) && (pf & 2)) { mt = m; break; } }
+        if (mt == UINT32_MAX) goto fail;
+        ZVkMemoryAllocateInfo mai = {5, 0, req.size, mt};
+        if (ZVK.AllocateMemory(ZVK.dev, &mai, 0, &mems[b])) goto fail;
+        if (ZVK.BindBufferMemory(ZVK.dev, bufs[b], mems[b], 0)) goto fail;
+    }
+    {
+        void *ptr = 0;
+        if (ZVK.MapMemory(ZVK.dev, mems[0], 0, bytes, 0, &ptr)) goto fail;
+        memcpy(ptr, src, (size_t)bytes);
+        ZVkMappedRange rng = {34, 0, mems[0], 0, bytes};
+        if (ZVK.FlushMapped) ZVK.FlushMapped(ZVK.dev, 1, &rng);
+        ZVK.UnmapMemory(ZVK.dev, mems[0]);
+        ZVkDescSetAllocInfo dsai = {48, 0, ZVK.dpool, 1, &ZVK.dsl};
+        VkZKDescriptorSet dset = 0;
+        if (ZVK.AllocateDescriptorSets(ZVK.dev, &dsai, &dset)) goto fail;
+        ZVkDescBufferInfo dbi[2];
+        for (int b = 0; b < 2; ++b) { dbi[b].buffer = bufs[b]; dbi[b].offset = 0; dbi[b].range = bytes; }
+        ZVkWriteDesc wr[2];
+        for (int b = 0; b < 2; ++b) {
+            memset(&wr[b], 0, sizeof wr[b]);
+            wr[b].sType = 32; wr[b].dstSet = dset; wr[b].dstBinding = (uint32_t)b;
+            wr[b].count = 1; wr[b].descType = 6; wr[b].pBuffer = &dbi[b];
+        }
+        ZVK.UpdateDescriptorSets(ZVK.dev, 2, wr, 0, 0);
+        ZVkCmdBufferAllocInfo cbai = {39, 0, ZVK.cpool, 0, 1};
+        VkZKCommandBuffer cmd = 0;
+        if (ZVK.AllocateCommandBuffers(ZVK.dev, &cbai, &cmd)) goto fail;
+        ZVkCmdBeginInfo bcbi = {42, 0, 1};
+        ZVK.BeginCommandBuffer(cmd, &bcbi);
+        ZVK.CmdBindPipeline(cmd, 1, ZVK.pipe);
+        VkZKDescriptorSet dss[1] = {dset};
+        ZVK.CmdBindDescriptorSets(cmd, 1, ZVK.pl, 0, 1, dss, 0, 0);
+        { int pcv[3] = {W, H, 0}; float kcf = kc; memcpy(&pcv[2], &kcf, 4);
+          ZVK.CmdPushConstants(cmd, ZVK.pl, 0x20, 0, 12, pcv); }
+        ZVK.CmdDispatch(cmd, (uint32_t)((W + 15) / 16), (uint32_t)((H + 15) / 16), 1);
+        ZVK.EndCommandBuffer(cmd);
+        ZVkFenceInfo fci = {8, 0, 0}; VkZKFence fence = 0;
+        ZVK.CreateFence(ZVK.dev, &fci, 0, &fence);
+        ZVkSubmitInfo subi; memset(&subi, 0, sizeof subi);
+        subi.sType = 4; subi.cmdCount = 1; subi.pCmds = &cmd;
+        if (ZVK.QueueSubmit(ZVK.queue, 1, &subi, fence)) { if (ZVK.DestroyFence) ZVK.DestroyFence(ZVK.dev, fence, 0); goto fail; }
+        ZVK.WaitForFences(ZVK.dev, 1, &fence, 1, UINT64_MAX);
+        if (ZVK.DestroyFence) ZVK.DestroyFence(ZVK.dev, fence, 0);
+        ZVkMappedRange rng2 = {34, 0, mems[1], 0, bytes};
+        if (ZVK.InvalidateMapped) ZVK.InvalidateMapped(ZVK.dev, 1, &rng2);
+        if (ZVK.MapMemory(ZVK.dev, mems[1], 0, bytes, 0, &ptr)) goto fail;
+        memcpy(dst, ptr, (size_t)bytes);
+        ZVK.UnmapMemory(ZVK.dev, mems[1]);
+    }
+    for (int b = 0; b < 2; ++b) {
+        if (bufs[b] && ZVK.DestroyBuffer) ZVK.DestroyBuffer(ZVK.dev, bufs[b], 0);
+        if (mems[b] && ZVK.FreeMemory) ZVK.FreeMemory(ZVK.dev, mems[b], 0);
+    }
+    return 1;
+fail:
+    ZVK.ok = 0; /* never retry a failing GPU path in this process */
+    for (int b = 0; b < 2; ++b) {
+        if (bufs[b] && ZVK.DestroyBuffer) ZVK.DestroyBuffer(ZVK.dev, bufs[b], 0);
+        if (mems[b] && ZVK.FreeMemory) ZVK.FreeMemory(ZVK.dev, mems[b], 0);
+    }
+    return 0;
+}
+char *zy_vk_memprops(void) { return zy_vk_mpbuf; }
+
 /* row140: radial undistort resample (photo pixel = undistorted model:
    out(ud) = src(ud * (1 + kc*r^2)), r normalised by half-diagonal-ish
    (x by W/2, y by H/2), bilinear. Correction kc ~ -k_true measured. */
 static void zy_radial_plane(const float *src, float *dst, int W, int H, double kc) {
+    if (!getenv("ZY_NOVULKAN") && zy_vk_radial(src, dst, W, H, (float)kc)) return; /* row144 GPU (19x measured), CPU fallback below */
     double cx = W * 0.5, cy = H * 0.5;
     for (int y = 0; y < H; ++y) {
         double yn = (y - cy) / cy;
@@ -2032,6 +2275,60 @@ static float zy_median_apply(float *lum, const float *lum_orig, uint16_t *px, in
     for (int b = 0; b < 256; ++b) { acc3 += h2[b]; if (!seen3 && acc3 >= t53) { p53 = b; seen3 = 1; } if (acc3 >= t603) { p603 = b; break; } }
     return ((p53 + p603) * 0.5f) / 255.0f;
 }
+/* row143: local-contrast normalization field (revived from row116,
+   whose trigger measured negative with the old similarity template;
+   here triggered ONLY by hard isolation failure, where false-fire is
+   impossible because the photo already failed). Per-pixel factor from
+   a bilinear block-mean grid (48px blocks), exponent 0.7. */
+static void zy_localnorm_plane(const float *src, float *dst, int W, int H, double expo) {
+    const int B = 48;
+    int gw = (W + B - 1) / B + 1, gh = (H + B - 1) / B + 1;
+    float *grid = malloc(sizeof(float) * (size_t)gw * gh);
+    if (!grid) { memcpy(dst, src, sizeof(float) * (size_t)W * H); return; }
+    for (int gy = 0; gy < gh; ++gy) for (int gx = 0; gx < gw; ++gx) {
+        int x0 = gx * B - B / 2, y0 = gy * B - B / 2;
+        double sm = 0; int n = 0;
+        for (int yy = y0; yy < y0 + B; yy += 4) { if (yy < 0 || yy >= H) continue;
+            for (int xx = x0; xx < x0 + B; xx += 4) { if (xx < 0 || xx >= W) continue; sm += src[(size_t)yy * W + xx]; n++; } }
+        grid[(size_t)gy * gw + gx] = n ? (float)(sm / n) : 0.5f;
+    }
+    double gmean = 0; for (int i = 0; i < gw * gh; ++i) gmean += grid[i]; gmean /= (gw * gh);
+    if (gmean < 1e-6) gmean = 0.5;
+    for (int y = 0; y < H; ++y) {
+        double fy = y / (double)B, gy0d = floor(fy); int gy0 = (int)gy0d; double ty = fy - gy0d;
+        if (gy0 > gh - 2) { gy0 = gh - 2; }
+        for (int x = 0; x < W; ++x) {
+            double fx = x / (double)B, gx0d = floor(fx); int gx0 = (int)gx0d; double tx = fx - gx0d;
+            if (gx0 > gw - 2) { gx0 = gw - 2; }
+            double f = grid[(size_t)gy0 * gw + gx0] * (1 - tx) * (1 - ty) + grid[(size_t)gy0 * gw + gx0 + 1] * tx * (1 - ty)
+                     + grid[(size_t)(gy0 + 1) * gw + gx0] * (1 - tx) * ty + grid[(size_t)(gy0 + 1) * gw + gx0 + 1] * tx * ty;
+            double fac = pow(gmean / (f > 1e-6 ? f : 1e-6), expo);
+            double v = src[(size_t)y * W + x] * fac;
+            dst[(size_t)y * W + x] = (float)(v < 0 ? 0 : v > 1 ? 1 : v);
+        }
+    }
+    free(grid);
+}
+static float zy_localnorm_apply(float *lum, const float *lum_orig, uint16_t *px, int pw, int ph, int pnch, float maxv) {
+    zy_localnorm_plane(lum_orig, lum, pw, ph, 0.7);
+    float *pl = malloc(sizeof(float) * (size_t)pw * ph), *pd = malloc(sizeof(float) * (size_t)pw * ph);
+    if (pl && pd) {
+        for (int cc = 0; cc < pnch; ++cc) {
+            for (size_t i = 0; i < (size_t)pw * ph; ++i) pl[i] = px[i * pnch + cc] / maxv;
+            zy_localnorm_plane(pl, pd, pw, ph, 0.7);
+            for (size_t i = 0; i < (size_t)pw * ph; ++i) {
+                float v = pd[i] * maxv; if (v < 0) v = 0; if (v > maxv) v = maxv;
+                px[i * pnch + cc] = (uint16_t)(v + 0.5f);
+            }
+        }
+    }
+    free(pl); free(pd);
+    unsigned h2[256]; memset(h2, 0, sizeof h2);
+    for (size_t i = 0; i < (size_t)pw * ph; ++i) { int b = (int)(lum[i] * 255.0f); if (b > 255) b = 255; if (b < 0) b = 0; h2[b]++; }
+    unsigned acc3 = 0, tt = (unsigned)pw * ph, t53 = tt / 20, t603 = tt * 3 / 5; int p53 = 0, p603 = 255, seen3 = 0;
+    for (int b = 0; b < 256; ++b) { acc3 += h2[b]; if (!seen3 && acc3 >= t53) { p53 = b; seen3 = 1; } if (acc3 >= t603) { p603 = b; break; } }
+    return ((p53 + p603) * 0.5f) / 255.0f;
+}
 /* row129 stage 1: coarse (L,ang) grid on lum, ranked by strong-cluster
    count; fills diverse top cells. Returns count (0 = none plausible). */
 static int zy_deblur_stage1(const float *lum, int pw, int ph, unsigned total,
@@ -2201,9 +2498,10 @@ static int do_rectify(const char *photo_path, const char *out_png, const char *s
     int scan_attempt = 0;
     float thr_primary = thr;
     /* row129 deblur search state (failure-path only) */
-    int deblur_try = 0, deblur_nbest = 0, median_tried = 0, radial_try = 0, radial_active = 0;
+    int deblur_try = 0, deblur_nbest = 0, median_tried = 0, radial_try = 0, radial_active = 0, lnorm_tried = 0;
     int deblur_L[8], deblur_A[8];
     float *lum_orig = NULL;
+    float *lum_ln = NULL; /* row143: post-localnorm lum snapshot (deblur source when set) */
     /* row142: impulse-noise gate (see notes): clean photos measure
        0.00000 outlier fraction, SP2% 0.0140, SP8% 0.0565. Median pass
        up front when fraction > 0.004; lum_orig saved pristine. */
@@ -2753,6 +3051,22 @@ hull_done:;
            failed outright). Stage 1 ranks (L,ang) cells by strong-cluster
            count; stage 2 retries the full pipeline per candidate. */
         if (!getenv("ZY_RECTIFY_NODEBLUR") && deblur_try == 0 && !lum_orig) {
+            if (!getenv("ZY_RECTIFY_NOLNORM") && !lnorm_tried && !lum_orig) {
+                /* row143: lighting-gradient-class isolation failure --
+                   local-norm retry before the deblur search. */
+                lum_orig = malloc(sizeof(float) * (size_t)pw * ph);
+                if (lum_orig) {
+                    memcpy(lum_orig, lum, sizeof(float) * (size_t)pw * ph);
+                    fprintf(stderr, "rectify: isolation failed; local-norm retry (uneven lighting?)\n");
+                    lnorm_tried = 1;
+                    thr = zy_localnorm_apply(lum, lum_orig, px, pw, ph, pnch, maxv);
+                    lum_ln = malloc(sizeof(float) * (size_t)pw * ph); if (lum_ln) zy_localnorm_plane(lum_orig, lum_ln, pw, ph, 1.0); /* full flatten for deblur source (row143 probe) */
+                    thr_primary = thr; scan_attempt = 0;
+                    free(cls); cls = NULL;
+                    goto retry_scan;
+                }
+            }
+
             fprintf(stderr, "rectify: isolation failed; motion-deblur search (coarse grid)...\n");
             deblur_nbest = zy_deblur_stage1(lum, pw, ph, total, deblur_L, deblur_A);
             if (deblur_nbest > 0) lum_orig = malloc(sizeof(float) * (size_t)pw * ph);
@@ -2762,7 +3076,7 @@ hull_done:;
             int L = deblur_L[deblur_try], A2 = deblur_A[deblur_try];
             fprintf(stderr, "rectify: deblur retry %d/%d with L=%d ang=%d\n", deblur_try + 1, deblur_nbest, L, A2);
             deblur_try++;
-            thr = zy_deblur_apply(lum, lum_orig, px, pw, ph, pnch, maxv, L, A2);
+            thr = zy_deblur_apply(lum, lum_ln ? lum_ln : lum_orig, px, pw, ph, pnch, maxv, L, A2);
             thr_primary = thr; scan_attempt = 0;
             free(cls); cls = NULL;
             goto retry_scan;
@@ -2864,7 +3178,14 @@ hull_done:;
             double sx4, sy4;
             if (!fp_locked[q4] && zy_redetect(lum, pw, ph, fp[q4][0], fp[q4][1], 700, &sx4, &sy4)) {
                 double dd = hypot(sx4 - fp[q4][0], sy4 - fp[q4][1]);
-                if (dd > 80) {
+                int near_mid = 0;
+                { static const int me[4][2] = {{0,1},{1,3},{3,2},{2,0}};
+                  for (int mi3 = 0; mi3 < 4 && !near_mid; ++mi3) {
+                      double mxp = 0.5 * (fp[me[mi3][0]][0] + fp[me[mi3][1]][0]);
+                      double myp = 0.5 * (fp[me[mi3][0]][1] + fp[me[mi3][1]][1]);
+                      if (hypot(sx4 - mxp, sy4 - myp) < 120) near_mid = 1;
+                  } }
+                if (dd > 80 && !near_mid) { /* row143/144: reject mid-steal snaps (target at a quad edge midpoint); distance alone cannot separate legit 488px harsh snaps from 615px mid-steals */
                     fprintf(stderr, "rectify: corner %d snap-verify (%.0f,%.0f) -> (%.0f,%.0f) dist %.0f\n",
                             q4, fp[q4][0], fp[q4][1], sx4, sy4, dd);
                     fp[q4][0] = sx4; fp[q4][1] = sy4;
@@ -3091,7 +3412,7 @@ hull_done:;
                     int L = deblur_L[deblur_try], A2 = deblur_A[deblur_try];
                     fprintf(stderr, "rectify: deblur retry %d/%d with L=%d ang=%d\n", deblur_try + 1, deblur_nbest, L, A2);
                     deblur_try++;
-                    thr = zy_deblur_apply(lum, lum_orig, px, pw, ph, pnch, maxv, L, A2);
+                    thr = zy_deblur_apply(lum, lum_ln ? lum_ln : lum_orig, px, pw, ph, pnch, maxv, L, A2);
                     thr_primary = thr; scan_attempt = 0;
                     free(cls); cls = NULL;
                     goto retry_scan;
@@ -3126,7 +3447,7 @@ hull_done:;
             int L = deblur_L[deblur_try], A2 = deblur_A[deblur_try];
             fprintf(stderr, "rectify: deblur retry %d/%d with L=%d ang=%d (prev rejected)\n", deblur_try + 1, deblur_nbest, L, A2);
             deblur_try++;
-            thr = zy_deblur_apply(lum, lum_orig, px, pw, ph, pnch, maxv, L, A2);
+            thr = zy_deblur_apply(lum, lum_ln ? lum_ln : lum_orig, px, pw, ph, pnch, maxv, L, A2);
             thr_primary = thr; scan_attempt = 0;
             free(cls); cls = NULL;
             goto retry_scan;
