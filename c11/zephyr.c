@@ -1111,6 +1111,18 @@ static int encode_core(const ZephyrParams *p_in, const float *samples, size_t n,
     int feat_w = p.res - 2 * ZY_SIDE_W;
     int hop = (int)(target / (size_t)(feat_w > 0 ? feat_w : 1));
     if (hop < 1) hop = 1;
+    /* row152: COLA guard. Hann overlap-add needs hop <= n_fft/2 for clean
+       reconstruction; hop > n_fft leaves overlap-add holes (measured:
+       res512 dur10s hop1000 ls 2.405 rms 0.018; res2048 dur48 hop1142>1024
+       dead). Fail loud in the garbage zone instead of emitting a silent tile. */
+    if (!p.legacy) {
+        if (hop > p.n_fft) {
+            fprintf(stderr, "zephyr: duration too long for one tile: hop %d > n_fft %d (res %d, dur %ds); use gaad-shapes/poster to split, or a larger --res\n", hop, p.n_fft, p.res, p.duration_secs);
+            free(y); return -1;
+        }
+        if (hop > p.n_fft / 2)
+            fprintf(stderr, "zephyr: warning: hop %d > n_fft/2 %d (COLA degraded zone); fidelity will drop -- larger --res or poster split advised\n", hop, p.n_fft / 2);
+    }
     Spec sp; memset(&sp, 0, sizeof sp);
     int stft_rc = p.legacy ? stft_run(y, target, p.n_fft, hop, &sp)
                            : stft_run_map(y, target, p.n_fft, feat_w, &sp);
