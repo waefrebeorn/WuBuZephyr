@@ -1084,7 +1084,8 @@ static int encode_core(const ZephyrParams *p_in, const float *samples, size_t n,
     ZephyrParams p = *p_in;
     if (p.legacy) { p.depth = 8; p.channels = 3; p.pred = 0; p.alpha_mode = 0; p.gate_mode = 0; }
     if (p.depth != 16) p.depth = 8;
-    if ((p.gate_mode & (32 | 2048 | 8192 | 16384 | 32768 | 65536 | 131072)) && p.channels < 4) p.channels = 4; /* row150: ramp implies thermal RGBA BEFORE nch is derived (was: bit32 added at line ~1105 but nch already 3 -> --gate 16384 silently encoded phasor pack pixel-identical to plasma) */
+    if ((p.gate_mode & (32 | 2048 | 8192 | 16384 | 32768 | 65536 | 131072)) && p.channels < 4) p.channels = 4;
+    if (p.pred) fprintf(stderr, "zephyr: warning: --pred is waveform-broken with the resize round trip (measured SNR -2dB vs phasor +13..21dB; logspec-only benefit). See CATALOG row154.\n");
     /* row126: FFT must be power-of-two >= 256 (header stores n_fft/256;
        radix-2 table needs pow2). Silent rc=-1 measured for --fft 768 --
        fail loud instead. */
@@ -1230,7 +1231,7 @@ static int encode_core(const ZephyrParams *p_in, const float *samples, size_t n,
                         float ph = atan2f(sn[oi], cs[oi]);
                         float pred_ph = tt == 0 ? ph : prev + om;
                         float rho = tt == 0 ? ph : zy_wrap_pi(ph - pred_ph);
-                        prev = pred_ph + rho;
+                        prev = tt == 0 ? ph : pred_ph + rho; /* row154 fix: was 2*ph at tt=0 */
                         float mm = mg[oi];
                         sn[oi] = mm * sinf(rho);
                         cs[oi] = mm * cosf(rho);
