@@ -1542,79 +1542,48 @@ static int do_rectify(const char *photo_path, const char *out_png, const char *s
     for (int i = 0; i < ntop; ++i) { mx += cls[i].x; my += cls[i].y; }
     mx /= ntop; my /= ntop;
     double bestd[4] = {-1,-1,-1,-1}; double fp[4][2] = {{0,0},{0,0},{0,0},{0,0}}; int have = 0;
+    double bests[4] = {0,0,0,0}; /* per-quadrant cluster strength (n*exp) of current pick */
     for (int i = 0; i < ntop; ++i) {
         if (cls[i].n < 3) continue;
         int qi = (cls[i].x < mx ? 0 : 1) + (cls[i].y < my ? 0 : 2);
         double d = (cls[i].x - mx) * (cls[i].x - mx) + (cls[i].y - my) * (cls[i].y - my);
-        if (d > bestd[qi]) { bestd[qi] = d; fp[qi][0] = cls[i].x; fp[qi][1] = cls[i].y; }
+        if (d > bestd[qi]) { bestd[qi] = d; bests[qi] = (double)cls[i].n * cls[i].exp; fp[qi][0] = cls[i].x; fp[qi][1] = cls[i].y; }
     }
     for (int q2 = 0; q2 < 4; ++q2) if (bestd[q2] > 0) have++;
-    /* impostor guard (row95): a mid-edge finder can win a quadrant when the
-       true corner is destroyed (measured: LM cluster picked as TL, warp
-       silently wrong). Validate quad geometry vs the poster finder quad
-       (opposite-edge ratios are perspective-robust); on failure evict the
-       worst corner's cluster and repick — or leave the quadrant empty so the
-       completion paths below (parallelogram/re-detect/2-corner) handle it. */
-    {
-        int excl[8]; int nexcl = 0;
-        const int ea[4] = {0, 1, 2, 0}, eb[4] = {1, 3, 3, 2}; /* top,right,bottom,left; fp order TL,TR,BL,BR */
-        for (int viter = 0; viter < 2 && have == 4; ++viter) {
-            double pe[4], fe[4], sc[4];
+    /* impostor guard (rows95+99): content clusters can fill a destroyed
+       quadrant and pass loose geometry (measured diag sim: opp 0.82/1.15,
+       asp 0.42 with two garbage picks). Tightened validation (opp+asp vs
+       poster pc ratios; at have==3 only asp of the parallelogram-completed
+       quad is meaningful) + cascading eviction of the WEAKEST-strength real
+       pick: 4->3 (completion machinery) ->2 (label-free hypothesis scoring,
+       which re-snaps any true finders a false eviction removed). */
+    if (have == 4) {
+        const int ea[4] = {0, 1, 2, 0}, eb[4] = {1, 3, 3, 2}; /* top,right,bottom,left; TL,TR,BL,BR */
+        for (int viter = 0; viter < 3 && have >= 3; ++viter) {
+            double qx[4], qy[4];
+            for (int k = 0; k < 4; ++k) { qx[k] = fp[k][0]; qy[k] = fp[k][1]; }
+            if (have == 3) {
+                int miss2 = -1; for (int k = 0; k < 4; ++k) if (bestd[k] <= 0) miss2 = k;
+                int op = miss2 ^ 3, a1 = -1, a2 = -1;
+                for (int k = 0; k < 4; ++k) if (k != miss2 && k != op) { if (a1 < 0) a1 = k; else a2 = k; }
+                qx[miss2] = qx[a1] + qx[a2] - qx[op]; qy[miss2] = qy[a1] + qy[a2] - qy[op];
+            }
+            double pe[4], fe[4];
             for (int e = 0; e < 4; ++e) {
                 pe[e] = hypot(pc[eb[e]][0] - pc[ea[e]][0], pc[eb[e]][1] - pc[ea[e]][1]);
-                fe[e] = hypot(fp[eb[e]][0] - fp[ea[e]][0], fp[eb[e]][1] - fp[ea[e]][1]);
-                sc[e] = fe[e] / pe[e];
+                fe[e] = hypot(qx[eb[e]] - qx[ea[e]], qy[eb[e]] - qy[ea[e]]);
             }
             double opp1 = (fe[0] / fe[2]) / (pe[0] / pe[2]);
             double opp2 = (fe[3] / fe[1]) / (pe[3] / pe[1]);
             double asp = (fe[0] / fe[3]) / (pe[0] / pe[3]);
-            if (opp1 > 0.55 && opp1 < 1.8 && opp2 > 0.55 && opp2 < 1.8 && asp > 0.4 && asp < 2.5) break;
-            /* evict the corner whose parallelogram-completed quad scores
-               best (edge-deviation ties between neighbours of a bad edge);
-               NO repick: quadrant goes empty -> completion machinery below
-               (parallelogram + re-detect + mid-anchor LSQ) handles it */
-            /* score each eviction hypothesis by mid-finder agreement:
-               complete the quad, build its homography, predict the 4
-               mid-edge poster points, sum distances to nearest clusters.
-               (Parallelogram-completion geometry alone TIES — every
-               completion is a perfect parallelogram; the mids break the tie.) */
-            int worst = 0; double wscore = 1e30;
-            double mids_p0[4][2] = {{CW / 2.0, pc[0][1]}, {CW / 2.0, pc[2][1]}, {pc[0][0], CH / 2.0}, {pc[1][0], CH / 2.0}};
-            for (int c2 = 0; c2 < 4; ++c2) {
-                double qx[4], qy[4];
-                for (int k = 0; k < 4; ++k) { qx[k] = fp[k][0]; qy[k] = fp[k][1]; }
-                int op = c2 ^ 3, aa = -1, ab = -1;
-                for (int k = 0; k < 4; ++k) if (k != c2 && k != op) { if (aa < 0) aa = k; else ab = k; }
-                qx[c2] = qx[aa] + qx[ab] - qx[op]; qy[c2] = qy[aa] + qy[ab] - qy[op];
-                double Ah[8][9]; double hv2[8];
-                for (int pi = 0; pi < 4; ++pi) {
-                    double x2 = pc[pi][0], y2 = pc[pi][1], X2 = qx[pi], Y2 = qy[pi];
-                    double *r0 = Ah[2*pi], *r1 = Ah[2*pi+1];
-                    r0[0]=x2; r0[1]=y2; r0[2]=1; r0[3]=0; r0[4]=0; r0[5]=0; r0[6]=-X2*x2; r0[7]=-X2*y2; r0[8]=X2;
-                    r1[0]=0; r1[1]=0; r1[2]=0; r1[3]=x2; r1[4]=y2; r1[5]=1; r1[6]=-Y2*x2; r1[7]=-Y2*y2; r1[8]=Y2;
-                }
-                if (zy_solve8(Ah, hv2)) continue;
-                double score = 0;
-                for (int mi = 0; mi < 4; ++mi) {
-                    double den = hv2[6] * mids_p0[mi][0] + hv2[7] * mids_p0[mi][1] + 1.0;
-                    if (fabs(den) < 1e-9) { score += 1e6; continue; }
-                    double pxp = (hv2[0] * mids_p0[mi][0] + hv2[1] * mids_p0[mi][1] + hv2[2]) / den;
-                    double pyp = (hv2[3] * mids_p0[mi][0] + hv2[4] * mids_p0[mi][1] + hv2[5]) / den;
-                    double bd = 1e18;
-                    for (size_t ci = 0; ci < ncl; ++ci) {
-                        if (cls[ci].n < 3) continue;
-                        double dd = (cls[ci].x - pxp) * (cls[ci].x - pxp) + (cls[ci].y - pyp) * (cls[ci].y - pyp);
-                        if (dd < bd) bd = dd;
-                    }
-                    score += sqrt(bd);
-                }
-                if (score < wscore) { wscore = score; worst = c2; }
-            }
-            fprintf(stderr, "rectify: impostor eviction scored by mid-finder agreement (best quadrant %d, score %.0fpx)\n", worst, wscore);
-            fprintf(stderr, "rectify: quad validation failed (opp %.2f/%.2f asp %.2f); evicting quadrant %d pick (%.0f,%.0f) -> completion\n",
-                    opp1, opp2, asp, worst, fp[worst][0], fp[worst][1]);
-            (void)excl; (void)nexcl;
-            bestd[worst] = -1; fp[worst][0] = fp[worst][1] = 0;
+            int pass = (asp > 0.62 && asp < 1.62) && (have == 3 || (opp1 > 0.62 && opp1 < 1.62 && opp2 > 0.62 && opp2 < 1.62));
+            if (pass) break;
+            int worst = -1; double wstr = 1e30;
+            for (int k = 0; k < 4; ++k) if (bestd[k] > 0 && bests[k] < wstr) { wstr = bests[k]; worst = k; }
+            if (worst < 0) break;
+            fprintf(stderr, "rectify: quad validation failed (opp %.2f/%.2f asp %.2f have=%d); evicting weakest quadrant %d pick (%.0f,%.0f)\n",
+                    opp1, opp2, asp, have, worst, fp[worst][0], fp[worst][1]);
+            bestd[worst] = -1; bests[worst] = 0; fp[worst][0] = fp[worst][1] = 0;
             have = 0; for (int q2 = 0; q2 < 4; ++q2) if (bestd[q2] > 0) have++;
         }
     }
@@ -1656,22 +1625,45 @@ static int do_rectify(const char *photo_path, const char *out_png, const char *s
                 double F1[2], F2[2];
                 if (pts[0][0] * ux + pts[0][1] * uy <= pts[1][0] * ux + pts[1][1] * uy) { memcpy(F1, pts[0], sizeof F1); memcpy(F2, pts[1], sizeof F2); }
                 else { memcpy(F1, pts[1], sizeof F1); memcpy(F2, pts[0], sizeof F2); }
-                /* templates: [0]=horiz+ [1]=horiz- [2]=vert+ [3]=vert-;
-                   lab[0..3] = corner labels for (F1,F2,M1,M2) */
-                static const int lab[4][4] = {{0,1,2,3},{2,3,0,1},{0,2,1,3},{1,3,0,2}};
-                double best_score = -1e30; int best_h = -1;
+                /* templates: [0..3]=edge horiz/vert x2sign (missing cand 2,3);
+                   [4..7]=diagonal pairs (row99): found pts are opposite corners,
+                   missing TR/BL by splitting the diagonal at poster aspect
+                   (a+b=d, b=+-r*rot90(a), r=wv/wh). lab = corner labels TL,TR,BL,BR per cand slot */
+                static const int lab[8][4] = {{0,1,2,3},{2,3,0,1},{0,2,1,3},{1,3,0,2},
+                                              {0,1,2,3},{0,1,2,3},{0,1,2,3},{0,1,2,3}};
+                double best_score = -1e30; int best_h = -1; int best_mis0 = 2, best_mis1 = 3;
                 double best_fp[4][2];
-                for (int h = 0; h < 4; ++h) {
-                    double offmag = (h < 2) ? wv * (elen / wh) : wh * (elen / wv);
-                    double sgn = (h == 0 || h == 2) ? 1.0 : -1.0;
-                    double ox = -uy * offmag * sgn, oy = ux * offmag * sgn; /* perp of edge */
+                for (int h = 0; h < 8; ++h) {
                     double cand[4][2];
-                    cand[0][0] = F1[0]; cand[0][1] = F1[1];
-                    cand[1][0] = F2[0]; cand[1][1] = F2[1];
-                    cand[2][0] = F1[0] + ox; cand[2][1] = F1[1] + oy;
-                    cand[3][0] = F2[0] + ox; cand[3][1] = F2[1] + oy;
+                    int mis0, mis1;
+                    if (h < 4) {
+                        double offmag = (h < 2) ? wv * (elen / wh) : wh * (elen / wv);
+                        double sgn = (h == 0 || h == 2) ? 1.0 : -1.0;
+                        double ox = -uy * offmag * sgn, oy = ux * offmag * sgn; /* perp of edge */
+                        cand[0][0] = F1[0]; cand[0][1] = F1[1];
+                        cand[1][0] = F2[0]; cand[1][1] = F2[1];
+                        cand[2][0] = F1[0] + ox; cand[2][1] = F1[1] + oy;
+                        cand[3][0] = F2[0] + ox; cand[3][1] = F2[1] + oy;
+                        mis0 = 2; mis1 = 3;
+                    } else {
+                        int sw = h >= 6;
+                        double Px = sw ? pts[1][0] : pts[0][0], Py = sw ? pts[1][1] : pts[0][1];
+                        double Rx = sw ? pts[0][0] : pts[1][0], Ry = sw ? pts[0][1] : pts[1][1];
+                        double dx = Rx - Px, dy = Ry - Py;
+                        double rr = wv / wh;
+                        double s = (h & 1) ? -1.0 : 1.0;
+                        double den2 = 1.0 + rr * rr;
+                        double ax = (dx + s * rr * dy) / den2, ay = (dy - s * rr * dx) / den2;
+                        cand[0][0] = Px; cand[0][1] = Py;
+                        cand[1][0] = Px + ax; cand[1][1] = Py + ay;
+                        cand[2][0] = Rx - ax; cand[2][1] = Ry - ay;
+                        cand[3][0] = Rx; cand[3][1] = Ry;
+                        mis0 = 1; mis1 = 2;
+                    }
                     double score = 0; int snaps = 0;
-                    for (int mi = 2; mi < 4; ++mi) {
+                    int misidx[2] = {mis0, mis1};
+                    for (int mi2 = 0; mi2 < 2; ++mi2) {
+                        int mi = misidx[mi2];
                         double sx, sy;
                         int hits = zy_redetect(lum, pw, ph, cand[mi][0], cand[mi][1], 700, &sx, &sy);
                         if (hits > 0) {
@@ -1682,12 +1674,12 @@ static int do_rectify(const char *photo_path, const char *out_png, const char *s
                         }
                     }
                     score += snaps * 100000.0;
-                    if (score > best_score) { best_score = score; best_h = h; memcpy(best_fp, cand, sizeof cand); }
+                    if (score > best_score) { best_score = score; best_h = h; best_mis0 = mis0; best_mis1 = mis1; memcpy(best_fp, cand, sizeof cand); }
                 }
                 if (best_h >= 0 && best_score > 0) {
                     for (int q2 = 0; q2 < 4; ++q2) { fp[lab[best_h][q2]][0] = best_fp[q2][0]; fp[lab[best_h][q2]][1] = best_fp[q2][1]; }
-                    miss_list[nmiss++] = lab[best_h][2];
-                    miss_list[nmiss++] = lab[best_h][3];
+                    miss_list[nmiss++] = lab[best_h][best_mis0];
+                    miss_list[nmiss++] = lab[best_h][best_mis1];
                     fprintf(stderr, "rectify: 2-corner completion hypothesis %d (snaps score %.0f) corners "
                             "TL(%.0f,%.0f) TR(%.0f,%.0f) BL(%.0f,%.0f) BR(%.0f,%.0f)\n",
                             best_h, best_score, fp[0][0], fp[0][1], fp[1][0], fp[1][1], fp[2][0], fp[2][1], fp[3][0], fp[3][1]);
@@ -1707,6 +1699,24 @@ static int do_rectify(const char *photo_path, const char *out_png, const char *s
         if (zy_redetect(lum, pw, ph, fp[miss][0], fp[miss][1], 450, &sx, &sy)) {
             fprintf(stderr, "rectify: re-detected missing finder %d at (%.0f,%.0f)\n", miss, sx, sy);
             fp[miss][0] = sx; fp[miss][1] = sy;
+        }
+    }
+    {   /* handedness fix (row99): diagonal-hypothesis templates can win with
+           a MIRRORED label assignment (points correct, TR<->BL swapped) —
+           cyclic rotation cannot fix a reflection. Compare signed area of
+           TL->TR->BR->BL for fp vs pc; on sign mismatch swap TR<->BL. A
+           front photo of the poster preserves orientation. */
+        double a_fp = 0, a_pc = 0;
+        static const int ord[4] = {0, 1, 3, 2};
+        for (int k = 0; k < 4; ++k) {
+            int i1 = ord[k], i2 = ord[(k + 1) % 4];
+            a_fp += fp[i1][0] * fp[i2][1] - fp[i2][0] * fp[i1][1];
+            a_pc += pc[i1][0] * pc[i2][1] - pc[i2][0] * pc[i1][1];
+        }
+        if ((a_fp < 0) != (a_pc < 0)) {
+            double t0 = fp[1][0], t1 = fp[1][1];
+            fp[1][0] = fp[2][0]; fp[1][1] = fp[2][1]; fp[2][0] = t0; fp[2][1] = t1;
+            fprintf(stderr, "rectify: mirrored label assignment detected (signed area %.0f vs poster %.0f); TR<->BL swapped\n", a_fp, a_pc);
         }
     }
     {   /* label-rotation normalization: quadrant labels (and 2-corner
