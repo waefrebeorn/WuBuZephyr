@@ -1865,6 +1865,13 @@ static int zy_deblur_stage1(const float *lum, int pw, int ph, unsigned total,
 static float zy_deblur_apply(float *lum, const float *lum_orig, uint16_t *px, int pw, int ph,
                              int pnch, float maxv, int L, int A2) {
     zy_wiener_plane(lum_orig, lum, pw, ph, L, (double)A2, 0.01);
+    if (getenv("ZY_RECTIFY_DEBLUR_LUMONLY")) { /* row133 A/B: geometry from deblurred lum, content from original px */
+        unsigned h2[256]; memset(h2, 0, sizeof h2);
+        for (size_t i2 = 0; i2 < (size_t)pw * ph; ++i2) { int b = (int)(lum[i2] * 255.0f); if (b > 255) b = 255; if (b < 0) b = 0; h2[b]++; }
+        unsigned acc3 = 0, tt = (unsigned)pw * ph, t53 = tt / 20, t603 = tt * 3 / 5; int p53 = 0, p603 = 255, seen3 = 0;
+        for (int b = 0; b < 256; ++b) { acc3 += h2[b]; if (!seen3 && acc3 >= t53) { p53 = b; seen3 = 1; } if (acc3 >= t603) { p603 = b; break; } }
+        return ((p53 + p603) * 0.5f) / 255.0f;
+    }
     float *pl = malloc(sizeof(float) * (size_t)pw * ph), *pd = malloc(sizeof(float) * (size_t)pw * ph);
     if (pl && pd) {
         for (int cc = 0; cc < pnch; ++cc) {
@@ -2687,6 +2694,7 @@ hull_done:;
             } else break;
         }
     }
+    int quad_ok = 1; /* row133: 0 when audit abstains (audit block sets it) */
     {   /* impostor audit (row117, handoff queue #2): settled corners are
            scored with the perspective-aware Jacobian template. Intact
            corners score ~1.0 (skew incl.); an impostor pick (content
@@ -2798,6 +2806,7 @@ hull_done:;
                 memcpy(fp, cur, sizeof fp);
                 for (int q6 = 0; q6 < 4; ++q6) fp_locked[q6] = 0;
             } else {
+                quad_ok = 0;
                 fprintf(stderr, "rectify: impostor audit abstained (total %.2f, allok %d)\n", totN, allok);
                 /* row129 trigger 2: settled-but-wrong quad (motion blur):
                    audit abstained with a poor total -> deblur search and
@@ -2819,6 +2828,24 @@ hull_done:;
                 }
             }
         }
+    }
+    /* row133: deblur-mode acceptance gate. A deblurred retry that the
+       audit rejected (quad_ok==0) must never reach the warp: try the
+       next candidate, or fail LOUD on exhaustion. (Pre-row133, trigger-2
+       exhaustion fell through and warped the last garbage quad --
+       measured on nc-poster L13/L21/L33 where NODEBLUR fails loud.) */
+    if (lum_orig && !quad_ok) {
+        if (deblur_try < deblur_nbest) {
+            int L = deblur_L[deblur_try], A2 = deblur_A[deblur_try];
+            fprintf(stderr, "rectify: deblur retry %d/%d with L=%d ang=%d (prev rejected)\n", deblur_try + 1, deblur_nbest, L, A2);
+            deblur_try++;
+            thr = zy_deblur_apply(lum, lum_orig, px, pw, ph, pnch, maxv, L, A2);
+            thr_primary = thr; scan_attempt = 0;
+            free(cls); cls = NULL;
+            goto retry_scan;
+        }
+        fprintf(stderr, "rectify: deblur search exhausted (%d candidates); failing loud rather than warping a rejected quad\n", deblur_nbest);
+        free(cls); free(lum); free(lum_orig); free(px); return 1;
     }
     /* cross-check refinement (ZXing): vertical scan fixes y, then a
        horizontal re-scan at the new y fixes x; two passes.
