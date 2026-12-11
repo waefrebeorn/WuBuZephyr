@@ -2826,6 +2826,18 @@ hull_done:;
                     free(cls); cls = NULL;
                     goto retry_scan;
                 }
+                /* row135: abstain gate. Audit rejected the settled quad
+                   (totN<2.0) and no deblur search is in play (lum_orig
+                   NULL: search disabled or found no candidate) -> fail
+                   LOUD instead of warping garbage. Measured separation:
+                   every legit suite photo either never triggers the audit
+                   or RECOVERS (zero legit abstains); every garbage-warp
+                   reference abstains (tot 0.07..1.63). ZY_RECTIFY_ALLOW_ABSTAIN=1
+                   restores the old warp-anyway behavior (A/B). */
+                if (!allok && totN < 2.0 && !lum_orig && !getenv("ZY_RECTIFY_ALLOW_ABSTAIN")) {
+                    fprintf(stderr, "rectify: impostor audit abstained (total %.2f); refusing to warp a rejected quad (ZY_RECTIFY_ALLOW_ABSTAIN=1 overrides)\n", totN);
+                    free(cls); free(lum); free(px); return 1;
+                }
             }
         }
     }
