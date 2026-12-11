@@ -366,6 +366,143 @@ static double snr_db(const float *ref, const float *est, size_t n)
     return 10.0 * log10(se / sn);
 }
 
+
+/* ---- row139: semantic analysis (genre/emotion colour + AI-readable tags) ----
+   Analytic C11 MIR features (no weights): tempo by onset-flux
+   autocorrelation with log-Gaussian preference (Ellis 2007), key/mode by
+   chroma vs Krumhansl-Kessler profiles (Pearson, 24 keys), spectral
+   centroid/flatness/rolloff, RMS dynamics, ZCR, band energies.
+   Valence/arousal: heuristic documented in CATALOG row139 (arousal ~
+   loudness+tempo+flux; valence ~ mode+centroid), NOT a learned model.
+   Dominant colour follows DadaSpec convention: independent per-band
+   normalisation, bass=R mid=G high=B, white = all bands loud. */
+static int do_semantic(const char *in_wav, const char *out_json) {
+    float *ch; int nch, sr; size_t frames;
+    if (zephyr_wav_read(in_wav, &ch, &nch, &sr, &frames)) { fprintf(stderr, "cannot read %s\n", in_wav); return 1; }
+    const int NFFT = 2048, HOP = 512, NB = 1025;
+    int nfr = frames >= (size_t)NFFT ? (int)((frames - NFFT) / HOP) + 1 : 0;
+    if (nfr < 4) { fprintf(stderr, "semantic: input too short (%zu frames)\n", frames); free(ch); return 1; }
+    float *mag = malloc(sizeof(float) * (size_t)nfr * NB);
+    float *onset = calloc((size_t)nfr, sizeof(float));
+    float *re = malloc(sizeof(float) * NFFT), *im = malloc(sizeof(float) * NFFT);
+    float *win = malloc(sizeof(float) * NFFT);
+    double chroma[12] = {0};
+    /* spectral stats accumulators */
+    double sum_cent = 0, sum_flat = 0, sum_roll = 0, sum_flux = 0;
+    double bandE[3] = {0, 0, 0}; long nvalid = 0;
+    for (int i = 0; i < NFFT; ++i) win[i] = 0.5f - 0.5f * cosf(2.0f * 3.14159265f * i / (NFFT - 1));
+    for (int f = 0; f < nfr; ++f) {
+        for (int i = 0; i < NFFT; ++i) {
+            double s = 0;
+            for (int c = 0; c < nch; ++c) s += ch[(size_t)c * frames + (size_t)f * HOP + i];
+            re[i] = (float)(s / nch) * win[i]; im[i] = 0;
+        }
+        zy_fft_run(re, im, NFFT, 0);
+        double csum = 0, wsum = 0, esum = 0, logsum = 0, linsum = 0;
+        double bandpow[3] = {0, 0, 0};
+        double prevE = 0;
+        for (int k = 0; k < NB; ++k) {
+            double m = sqrt((double)re[k] * re[k] + (double)im[k] * im[k]);
+            mag[(size_t)f * NB + k] = (float)m;
+            double fq = (double)k * sr / NFFT;
+            csum += fq * m; wsum += m;
+            double e = m * m; esum += e;
+            logsum += log(e + 1e-12); linsum += e;
+            int b = fq < 250 ? 0 : (fq < 4000 ? 1 : 2);
+            bandpow[b] += e;
+            if (f > 0) { double d = m - mag[(size_t)(f - 1) * NB + k]; if (d > 0) onset[f] += (float)d; }
+            (void)prevE;
+            if (fq >= 50 && fq <= 5000) {
+                double midi = 69 + 12 * log(fq / 440.0) / log(2.0);
+                int pc = (int)floor(midi + 0.5); pc %= 12; if (pc < 0) pc += 12;
+                chroma[pc] += m;
+            }
+        }
+        if (wsum > 1e-9) {
+            double cent = csum / wsum;
+            double flat = exp(logsum / NB) / (linsum / NB + 1e-12);
+            double cum = 0, roll = sr / 2.0;
+            for (int k = 0; k < NB; ++k) { cum += mag[(size_t)f * NB + k] * mag[(size_t)f * NB + k]; if (cum >= 0.85 * esum) { roll = (double)k * sr / NFFT; break; } }
+            sum_cent += cent; sum_flat += flat; sum_roll += roll; nvalid++;
+            for (int b = 0; b < 3; ++b) bandE[b] += bandpow[b];
+        }
+    }
+    free(re); free(im);
+    /* RMS / dynamics / ZCR on mono mix */
+    double ss = 0, peak = 0; long zc = 0;
+    for (size_t i = 0; i < frames; ++i) {
+        double s = 0; for (int c = 0; c < nch; ++c) s += ch[(size_t)c * frames + i];
+        s /= nch; ss += s * s; if (fabs(s) > peak) peak = fabs(s);
+        if (i > 0) { double p = 0; for (int c = 0; c < nch; ++c) p += ch[(size_t)c * frames + i - 1]; p /= nch; if ((s < 0) != (p < 0)) zc++; }
+    }
+    double rms = sqrt(ss / (frames > 0 ? frames : 1));
+    double zcr = frames > 0 ? (double)zc / frames : 0;
+    /* tempo: autocorr of onset envelope (log1p), lags for 30..240 BPM, log-gauss preference centred 120 */
+    double frate = (double)sr / HOP;
+    for (int f = 0; f < nfr; ++f) onset[f] = log1pf(onset[f]);
+    double mean_o = 0; for (int f = 0; f < nfr; ++f) mean_o += onset[f]; mean_o /= nfr;
+    for (int f = 0; f < nfr; ++f) onset[f] -= (float)mean_o;
+    int lagmin = (int)(frate * 60.0 / 240.0), lagmax = (int)(frate * 60.0 / 30.0);
+    if (lagmax > nfr - 1) lagmax = nfr - 1;
+    double best_tempo = 0, best_sc = -1e30, second_tempo = 0, second_sc = -1e30;
+    for (int lag = lagmin; lag <= lagmax; ++lag) {
+        double ac = 0; for (int f = 0; f + lag < nfr; ++f) ac += onset[f] * onset[f + lag];
+        ac /= (nfr - lag);
+        double bpm = frate * 60.0 / lag;
+        double w = exp(-0.5 * pow(log(bpm / 120.0) / (0.5 * log(2.0) * 2), 2.0)); /* ~2-octave sigma preference */
+        double sc = ac * (0.35 + 0.65 * w);
+        if (sc > best_sc) { second_sc = best_sc; second_tempo = best_tempo; best_sc = sc; best_tempo = bpm; }
+        else if (sc > second_sc) { second_sc = sc; second_tempo = bpm; }
+    }
+    /* key/mode: Pearson vs KK profiles (C major/minor rotated) */
+    static const double KKmaj[12] = {6.35,2.23,3.48,2.33,4.38,4.09,2.52,5.19,2.39,3.66,2.29,2.88};
+    static const double KKmin[12] = {6.33,2.68,3.52,5.38,2.60,3.53,2.54,4.75,3.98,2.69,3.34,3.17};
+    static const char *NN[12] = {"C","C#","D","D#","E","F","F#","G","G#","A","A#","B"};
+    double cm = 0; for (int i = 0; i < 12; ++i) cm += chroma[i]; cm /= 12;
+    double cvar = 0; for (int i = 0; i < 12; ++i) cvar += (chroma[i] - cm) * (chroma[i] - cm);
+    double best_corr = -2, best_maj_corr = -2, best_min_corr = -2; int best_key = 0, best_mode = 0; /*0 maj 1 min*/
+    for (int tonic = 0; tonic < 12; ++tonic) for (int mode = 0; mode < 2; ++mode) {
+        const double *prof = mode == 0 ? KKmaj : KKmin;
+        double pm = 0; for (int i = 0; i < 12; ++i) pm += prof[i]; pm /= 12;
+        double num = 0, pv = 0;
+        for (int i = 0; i < 12; ++i) { double p = prof[(i - tonic + 12) % 12]; num += (chroma[i] - cm) * (p - pm); pv += (p - pm) * (p - pm); }
+        double corr = (cvar > 0 && pv > 0) ? num / sqrt(cvar * pv) : 0;
+        if (mode == 0 && corr > best_maj_corr) best_maj_corr = corr;
+        if (mode == 1 && corr > best_min_corr) best_min_corr = corr;
+        if (corr > best_corr) { best_corr = corr; best_key = tonic; best_mode = mode; }
+    }
+    double mode_val = best_maj_corr - best_min_corr; /* >0 major-ish */
+    double cent = nvalid ? sum_cent / nvalid : 0;
+    double flat = nvalid ? sum_flat / nvalid : 0;
+    double roll = nvalid ? sum_roll / nvalid : 0;
+    /* band colour: per-band normalised (DadaSpec), white when all loud */
+    double bmax = bandE[0]; if (bandE[1] > bmax) bmax = bandE[1]; if (bandE[2] > bmax) bmax = bandE[2];
+    double cr = bmax > 0 ? bandE[0] / bmax : 0, cg = bmax > 0 ? bandE[1] / bmax : 0, cb = bmax > 0 ? bandE[2] / bmax : 0;
+    /* valence/arousal heuristic (documented row139; NOT learned):
+       arousal from loudness+tempo+flux density; valence from mode+centroid brightness. */
+    double arousal = 0.35 * (rms > 0 ? fmin(1.0, rms * 4) : 0) + 0.35 * (((best_tempo > 0 ? best_tempo : 60) - 40) / 200.0) + 0.30 * fmin(1.0, flat * 3);
+    if (arousal < 0) arousal = 0; if (arousal > 1) arousal = 1;
+    double valence = 0.5 + 0.35 * mode_val + 0.15 * ((cent > 0 ? log(cent / 440.0) / log(2.0) : 0) / 4.0);
+    if (valence < 0) valence = 0; if (valence > 1) valence = 1;
+    FILE *jf = fopen(out_json, "w");
+    if (!jf) { fprintf(stderr, "semantic: cannot write %s\n", out_json); free(ch); free(mag); free(onset); free(win); return 1; }
+    fprintf(jf, "{\n  \"codec\": \"Zephyr semantic (C11, row139)\",\n");
+    fprintf(jf, "  \"input\": \"%s\", \"sample_rate\": %d, \"channels\": %d, \"frames\": %zu,\n", in_wav, sr, nch, frames);
+    fprintf(jf, "  \"tempo_bpm\": %.1f, \"tempo_secondary_bpm\": %.1f,\n", best_tempo, second_tempo);
+    fprintf(jf, "  \"key\": \"%s %s\", \"key_corr\": %.3f, \"mode\": \"%s\", \"mode_valence\": %.3f,\n", NN[best_key], best_mode ? "minor" : "major", best_corr, best_mode ? "minor" : "major", mode_val);
+    fprintf(jf, "  \"spectral_centroid_hz\": %.1f, \"spectral_flatness\": %.4f, \"rolloff85_hz\": %.1f,\n", cent, flat, roll);
+    fprintf(jf, "  \"rms\": %.4f, \"peak\": %.4f, \"zcr\": %.4f,\n", rms, peak, zcr);
+    fprintf(jf, "  \"band_energy\": [%.4g, %.4g, %.4g], \"dominant_color_rgb\": [%d, %d, %d],\n",
+            bandE[0], bandE[1], bandE[2], (int)lround(255 * cr), (int)lround(255 * cg), (int)lround(255 * cb));
+    fprintf(jf, "  \"valence\": %.3f, \"arousal\": %.3f\n}\n", valence, arousal);
+    int wrc = zy_close_write(jf, out_json);
+    free(ch); free(mag); free(onset); free(win);
+    if (wrc) return 1;
+    printf("semantic: tempo %.1f BPM key %s %s centroid %.0f Hz valence %.2f arousal %.2f -> %s\n",
+           best_tempo, NN[best_key], best_mode ? "minor" : "major", cent, valence, arousal, out_json);
+    return 0;
+}
+
 static int do_test(void)
 {
     int sr = 48000;
@@ -4119,6 +4256,7 @@ int main(int argc, char **argv)
     if (!strcmp(cmd, "gaad-decode")) return do_gaad_decode(in, out, p.gl_iters);
     if (!strcmp(cmd, "quat-encode")) return do_quat_encode(in, out, &p);
     if (!strcmp(cmd, "quat-decode")) return do_quat_decode(in, out, &p);
+    if (!strcmp(cmd, "semantic")) return do_semantic(in, out);
     if (!strcmp(cmd, "quat-vision")) return do_quat_vision(in, out);
     fprintf(stderr, "unknown command %s\n", cmd);
     return 2;
