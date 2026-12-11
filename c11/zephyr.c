@@ -438,6 +438,58 @@ static void gl_polish(Spec *sp, int n_fft, int hop, size_t len, int iters, int u
     int gl_fast = 0; double gl_beta = 0.8;
     { const char *ef = getenv("ZY_GL_FAST"); if (ef && ef[0] == '1') gl_fast = 1;
       const char *eb = getenv("ZY_GL_BETA"); if (eb) { double v = atof(eb); if (v >= 0 && v < 1) gl_beta = v; } }
+    /* coarse-to-fine GL (row98): first K iterations on the even-frame subset
+       (half the ISTFT/STFT cost, fewer constraints per the hop-doubling
+       literature), phase interpolated back to odd frames, then the normal
+       full loop runs the remaining budget. ZY_GL_COARSE=K (0=off). */
+    int gl_coarse = 0;
+    { const char *ec = getenv("ZY_GL_COARSE"); if (ec) { int v = atoi(ec); if (v > 0) gl_coarse = v; } }
+    if (gl_coarse > 0 && sp->frames >= 16 && iters > gl_coarse + 2) {
+        int fc = (sp->frames + 1) / 2;
+        Spec cs; memset(&cs, 0, sizeof cs);
+        cs.bins = sp->bins; cs.frames = fc;
+        cs.mag = (float *)xmalloc(sizeof(float) * (size_t)sp->bins * (size_t)fc);
+        cs.sinp = (float *)xmalloc(sizeof(float) * (size_t)sp->bins * (size_t)fc);
+        cs.cosp = (float *)xmalloc(sizeof(float) * (size_t)sp->bins * (size_t)fc);
+        for (int b = 0; b < sp->bins; ++b)
+            for (int k = 0; k < fc; ++k) {
+                size_t so = (size_t)b * sp->frames + (size_t)(2 * k);
+                size_t dof = (size_t)b * fc + (size_t)k;
+                cs.mag[dof] = sp->mag[so]; cs.sinp[dof] = sp->sinp[so]; cs.cosp[dof] = sp->cosp[so];
+            }
+        int cok = 1;
+        for (int it = 0; it < gl_coarse && cok; ++it) {
+            if (use_map) { if (istft_run_map(&cs, n_fft, len, y)) cok = 0; }
+            else if (istft_run(&cs, n_fft, hop * 2, cap, y)) cok = 0;
+            if (!cok) break;
+            Spec ns; memset(&ns, 0, sizeof ns);
+            if (use_map) { if (stft_run_map(y, len, n_fft, fc, &ns)) cok = 0; }
+            else if (stft_run(y, cap, n_fft, hop * 2, &ns)) cok = 0;
+            if (!cok) break;
+            int nf2 = ns.frames < fc ? ns.frames : fc;
+            for (int i = 0; i < sp->bins * nf2; ++i) { cs.sinp[i] = ns.sinp[i]; cs.cosp[i] = ns.cosp[i]; }
+            spec_free(&ns);
+        }
+        if (cok) {
+            for (int b = 0; b < sp->bins; ++b)
+                for (int f = 0; f < sp->frames; ++f) {
+                    size_t o = (size_t)b * sp->frames + (size_t)f;
+                    if ((f & 1) == 0) {
+                        size_t co = (size_t)b * fc + (size_t)(f / 2);
+                        sp->sinp[o] = cs.sinp[co]; sp->cosp[o] = cs.cosp[co];
+                    } else {
+                        int k = f / 2;
+                        size_t c0 = (size_t)b * fc + (size_t)k;
+                        size_t c1 = (size_t)b * fc + (size_t)(k + 1 < fc ? k + 1 : k);
+                        float ss = cs.sinp[c0] + cs.sinp[c1], cc = cs.cosp[c0] + cs.cosp[c1];
+                        float mm = sqrtf(ss * ss + cc * cc);
+                        if (mm > 1e-9f) { sp->sinp[o] = ss / mm; sp->cosp[o] = cc / mm; }
+                    }
+                }
+            iters -= gl_coarse;
+        }
+        spec_free(&cs);
+    }
     float *yprev = NULL, *ynew = NULL;
     if (gl_fast) { yprev = (float *)xmalloc(sizeof(float) * cap); ynew = (float *)xmalloc(sizeof(float) * cap); if (!yprev || !ynew) gl_fast = 0; }
     int have_extrap = 0;
