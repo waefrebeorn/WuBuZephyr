@@ -896,12 +896,31 @@ static int header_read(const uint16_t *rgb, int w, int nch, float maxv, ZephyrPa
     return 1;
 }
 
+const ZyResRung zy_res_ladder[] = {
+    {128, 1024, 2}, {192, 1024, 3}, {256, 1024, 4}, {320, 1024, 4},
+    {384, 1024, 4}, {512, 1024, 4}, {640, 1024, 8}, {768, 1024, 8},
+    {1024, 1024, 8}, {1536, 1024, 12}, {2048, 1024, 16}, {3072, 1024, 24},
+    {4096, 1024, 32}, {6144, 1024, 48}, {8192, 1024, 64},
+};
+const int zy_res_ladder_n = (int)(sizeof(zy_res_ladder) / sizeof(zy_res_ladder[0]));
+int zephyr_ladder_fft(int res)
+{
+    /* nearest rung by |res-rung| (log-distance: rungs grow ~1.5x) */
+    double lr = log((double)(res > 0 ? res : 1024));
+    int best = 1024; double bd = 1e30;
+    for (int i = 0; i < zy_res_ladder_n; ++i) {
+        double d = fabs(log((double)zy_res_ladder[i].res) - lr);
+        if (d < bd) { bd = d; best = zy_res_ladder[i].n_fft; }
+    }
+    return best;
+}
+
 void zephyr_default_params(ZephyrParams *p)
 {
     p->sample_rate = 48000;
     p->duration_secs = 4;
     p->res = 1024;
-    p->n_fft = 2048;
+    p->n_fft = 1024; /* ladder-matched (row126; was fixed 2048) */
     p->legacy = 0;
     p->gl_iters = 0;
     p->depth = 8;
@@ -918,6 +937,14 @@ static int encode_core(const ZephyrParams *p_in, const float *samples, size_t n,
     ZephyrParams p = *p_in;
     if (p.legacy) { p.depth = 8; p.channels = 3; p.pred = 0; p.alpha_mode = 0; p.gate_mode = 0; }
     if (p.depth != 16) p.depth = 8;
+    /* row126: FFT must be power-of-two >= 256 (header stores n_fft/256;
+       radix-2 table needs pow2). Silent rc=-1 measured for --fft 768 --
+       fail loud instead. */
+    if (!p.legacy && (p.n_fft < 256 || (p.n_fft & (p.n_fft - 1)) != 0)) {
+        fprintf(stderr, "zephyr: n_fft %d unsupported (need power of two >= 256; ladder default %d for res %d)\n",
+                p.n_fft, zephyr_ladder_fft(p.res), p.res);
+        return -1;
+    }
     int nch = (p.channels >= 4) ? 4 : 3;
     float maxv = (p.depth == 16) ? 65535.0f : 255.0f;
     const BandDef *bands = p.legacy ? bands_legacy : bands_v2;

@@ -178,6 +178,25 @@ replacement for ADM/BWF delivery masters.
 
 MIT — see [LICENSE](LICENSE).
 
+## Resolution ladder (`--res N`, row126)
+
+Every tile edge from 256 to 8192 is a named rung; `--res` alone selects the
+measured-matched FFT (explicit `--fft N` always overrides; FFT must be a
+power of two >= 256, enforced loud). Header stores both `res/16` and
+`n_fft/256`, so res must be a multiple of 16. Poster sidecars record
+per-tile `n_fft` for the composite tier.
+
+| rung (tile edge) | matched FFT | notes (4 s measured, suite synth) |
+|---|---|---|
+| 256 | 1024 | logspec 0.209 (vs 0.455 @fft2048); waveform SNR 6.4 vs 9.5 trade |
+| 320–512 | 1024 | 512: 0.216 / 20.8 dB (was 0.317 / 20.2 @2048) |
+| 640–1024 | 1024 | 1024: 0.140 / 25.2 dB (was 0.223 / 21.6) |
+| 1536–8192 | 1024 | 2048: 0.062 / 26.2 dB (was 0.130 / 24.3); gains flatten past 4096 |
+
+Print/photo tier still follows rows 63–65: res384 print-margin posters for
+camera capture, res512+ for screen/JPEG tiers. Mixed-res posters pick the
+rung by leaf area (existing tiers 1024/512/256, each ladder-matched).
+
 ## Pack modes (`--gate N` bitfield, all optional, SNR-neutral unless noted)
 
 | bit | value | name | effect |

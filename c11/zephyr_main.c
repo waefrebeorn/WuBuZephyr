@@ -1051,7 +1051,7 @@ static int do_gaad_shapes_encode(const char *in_wav, const char *out_png, Zephyr
     /* json sidecar path: <out>.shapes.json */
     char jpath[1024]; snprintf(jpath, sizeof jpath, "%s.shapes.json", out_png);
     FILE *jf = fopen(jpath, "w");
-    if (jf) fprintf(jf, "{\n  \"codec\": \"Zephyr-HD GAAD shapes (C11)\",\n  \"canvas\": [%d, %d],\n  \"tile_res\": %d,\n  \"sample_rate\": %d,\n  \"channels\": %d, \"gate\": %d, \"depth\": %d, \"print_margin\": %d,\n  \"tiles\": [\n", poster, poster_h, T, sr, nch, p->gate_mode, p->depth, print_margin);
+    if (jf) fprintf(jf, "{\n  \"codec\": \"Zephyr-HD GAAD shapes (C11)\",\n  \"canvas\": [%d, %d],\n  \"tile_res\": %d, \"n_fft\": %d,\n  \"sample_rate\": %d,\n  \"channels\": %d, \"gate\": %d, \"depth\": %d, \"print_margin\": %d,\n  \"tiles\": [\n", poster, poster_h, T, p->n_fft, sr, nch, p->gate_mode, p->depth, print_margin);
     size_t cursor = 0;
     int uni_res = -1; /* --parity: -1 unset, -2 mixed */
     int nwrote = 0;
@@ -1147,6 +1147,7 @@ static int do_gaad_shapes_encode(const char *in_wav, const char *out_png, Zephyr
            finders to x~392) overflows smaller tiles -- measured res256
            gate1068 decode corr 0.0084. Exact files stay decodable. */
         int lres = T;
+        int lfft = tp.n_fft;
         if (mixed_res) {
             /* area-based tiers (min-dim fails on wide leaves: Hilbert cells
                396x245 would all fall to 256 -- measured v3 bug, tile0 lo
@@ -1155,6 +1156,7 @@ static int do_gaad_shapes_encode(const char *in_wav, const char *out_png, Zephyr
             lres = area >= 512L * 512L ? 1024 : (area >= 256L * 256L ? 512 : 256);
             if (lres > T) lres = T;
             tp.res = lres;
+            tp.n_fft = zephyr_ladder_fft(lres); /* row126 per-tier matched FFT */
         }
         if (uni_res < 0) uni_res = lres; else if (lres != uni_res) uni_res = -2;
         /* per-tile exact file */
@@ -1249,10 +1251,11 @@ static int do_gaad_shapes_encode(const char *in_wav, const char *out_png, Zephyr
             for (int k = 0; k < npeaks; ++k) pp += snprintf(pp, sizeof peaks_part - (size_t)(pp - peaks_part), "%s%d", k ? ", " : "", tile_peaks[k]);
             snprintf(pp, sizeof peaks_part - (size_t)(pp - peaks_part), "]");
         }
+        lfft = tp.n_fft;
         if (jf && tile_ok) {
             const char *bn = zy_path_base(tpath);
-            fprintf(jf, "    {\"i\": %d, \"rect\": [%d, %d, %d, %d], \"start_s\": %.3f, \"dur_s\": %d, \"res\": %d, \"file\": \"%s\"%s%s}%s\n",
-                    i, lv[i].x, lv[i].y, lv[i].w, lv[i].h, (double)cursor / sr, dsec, lres, bn, hi_part, peaks_part,
+            fprintf(jf, "    {\"i\": %d, \"rect\": [%d, %d, %d, %d], \"start_s\": %.3f, \"dur_s\": %d, \"res\": %d, \"n_fft\": %d, \"file\": \"%s\"%s%s}%s\n",
+                    i, lv[i].x, lv[i].y, lv[i].w, lv[i].h, (double)cursor / sr, dsec, lres, lfft, bn, hi_part, peaks_part,
                     (i + 1 < nlv && cursor + segf < frames) ? "," : "");
         }
         cursor += segf;
@@ -2879,7 +2882,7 @@ static void gaad_fill_block(uint16_t *tile, int res, int pnch, int blk, uint16_t
 }
 
 static void gaad_repair_header(uint16_t *tile, int res, int pnch, float maxv, int sr, int dur_s,
-                               int gate, int depth, const int *peaks, int npeaks)
+                               int gate, int depth, const int *peaks, int npeaks, int fft_s)
 {
     const int HH = 16; /* ZY_HEADER_H in zephyr.c */
     float sc = maxv / 255.0f;
@@ -2899,7 +2902,8 @@ static void gaad_repair_header(uint16_t *tile, int res, int pnch, float maxv, in
        Writing index form into a v3 tile made tile_samples read 8000 Hz
        (measured: 1.8M vs 4.8M frames on a bin36-era poster). */
     { int sri = zephyr_sr_index(sr); vals[5] = (vals[2] == 4 && sri >= 0) ? sri : sr / 1000; }
-    if (vals[6] != 1 && vals[6] != 2 && vals[6] != 4 && vals[6] != 8 && vals[6] != 16) vals[6] = 8;
+    if (fft_s >= 256 && (fft_s & (fft_s - 1)) == 0) vals[6] = fft_s / 256; /* row126: sidecar n_fft truth */
+    else if (vals[6] != 1 && vals[6] != 2 && vals[6] != 4 && vals[6] != 8 && vals[6] != 16) vals[6] = 4; /* ladder-matched default 1024 */
     if (dur_s > 0) vals[7] = dur_s;
     if (vals[7] < 1 || vals[7] > 3600) vals[7] = dur_s > 0 ? dur_s : 4;
     if (vals[8] < 1 || vals[8] > 16) vals[8] = 9;
@@ -3350,7 +3354,9 @@ static int do_gaad_decode(const char *poster_png, const char *out_wav, int gl_it
                 while (*pp == ' ' || *pp == ',') ++pp;
             }
         }
-        gaad_repair_header(tile, res, pnch, maxv, sr, dur_s, gate, depth, tpeaks, ntp);
+        { int tfft = 0; const char *fk3 = strstr(cur, "\"n_fft\": ");
+          if (fk3 && (size_t)(fk3 - cur) < olen) tfft = atoi(fk3 + strlen("\"n_fft\": "));
+          gaad_repair_header(tile, res, pnch, maxv, sr, dur_s, gate, depth, tpeaks, ntp, tfft); }
         ZephyrParams p; memset(&p, 0, sizeof p);
         p.res = res; p.depth = pdepth; p.channels = pnch; p.sample_rate = sr; p.gl_iters = gl_iters;
         size_t frames = zephyr_tile_samples(tile, res, pnch, maxv);
@@ -3667,6 +3673,7 @@ int main(int argc, char **argv)
         return 2;
     }
     ZephyrParams p; zephyr_default_params(&p);
+    int fft_explicit = 0;
     int poster_px = 2048, poster_h = 2048, golden_time = 0, layout_hilbert = 0, mixed_res = 0, octave = 0, ref_margin = 0, print_margin = 0, parity = 0;
     const char *cmd = argv[1];
     if (!strcmp(cmd, "version")) {
@@ -3689,6 +3696,7 @@ int main(int argc, char **argv)
     const char *in = NULL, *out = NULL;
     for (int i = 2; i < argc; ++i) {
         if (!strcmp(argv[i], "--res") && i + 1 < argc) p.res = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--fft") && i + 1 < argc) { p.n_fft = atoi(argv[++i]); fft_explicit = 1; }
         else if (!strcmp(argv[i], "--legacy")) p.legacy = 1;
         else if (!strcmp(argv[i], "--gl") && i + 1 < argc) p.gl_iters = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--dur") && i + 1 < argc) p.duration_secs = atoi(argv[++i]);
@@ -3720,6 +3728,10 @@ int main(int argc, char **argv)
         else if (!in) in = argv[i];
         else if (!out) out = argv[i];
     }
+    if (!fft_explicit && (!strcmp(cmd, "encode") || !strcmp(cmd, "atmos-encode") ||
+        !strcmp(cmd, "poster-encode") || !strcmp(cmd, "gaad-shapes") || !strcmp(cmd, "quat-encode") ||
+        !strcmp(cmd, "refstrip")))
+        p.n_fft = zephyr_ladder_fft(p.res); /* row126: matched FFT per rung (explicit --fft wins) */
     if (!in || !out) { fprintf(stderr, "need input and output paths\n"); return 2; }
     if (!strcmp(cmd, "encode")) return do_encode_mono(in, out, &p);
     if (!strcmp(cmd, "decode")) return do_decode_mono(in, out, &p);

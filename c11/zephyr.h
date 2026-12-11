@@ -45,7 +45,18 @@ typedef struct {
     int gate_mode;       /* 0 = pure phasor G/B; 2 = magnitude-gated (black floor) */
 } ZephyrParams;
 
-/* defaults: 48 kHz, 4 s, res 1024, n_fft 2048, v2 */
+/* Resolution ladder (row126): tile edge -> matched FFT. Measured on the
+   suite synth (4 s): fft1024 is the sweet spot from res320 upward; res256
+   keeps fft1024 for spectral quality (logspec 0.209 vs 0.455 @2048) at a
+   waveform-SNR cost (6.4 vs 9.5 dB). Arbitrary res snaps to the nearest
+   rung; explicit n_fft always overrides. Header stores res/16 and
+   n_fft/256, so res must be a multiple of 16 and n_fft a multiple of 256
+   (power-of-two FFT >= 256 enforced loud at encode, row126). */
+typedef struct { int res; int n_fft; int dur_secs; } ZyResRung;
+extern const ZyResRung zy_res_ladder[];
+extern const int zy_res_ladder_n;
+int zephyr_ladder_fft(int res); /* matched n_fft for a tile edge */
+/* defaults: 48 kHz, 4 s, res 1024, n_fft 1024 (ladder-matched), v2 */
 void zephyr_default_params(ZephyrParams *p);
 
 /* Encode mono float samples (any length; trimmed/padded to duration*sr)

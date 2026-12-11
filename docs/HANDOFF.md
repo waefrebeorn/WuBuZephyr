@@ -7,14 +7,14 @@ phones, printers, chat-app recompression (JPEG/WebP/JXL/AVIF), and simulated
 phone photos (`rectify`: QR-finder homography + recovery ladder). Fidelity
 tiers range from exact per-tile files (waveform-exact) through GF(256) parity
 repair to JPEG-survivable grey spectral posters. Full measured record:
-`docs/CATALOG.md` (rows 1–125, every claim has a measurement).
+`docs/CATALOG.md` (rows 1–126, every claim has a measurement).
 
 ## Repo / build / test (verified commands)
 
 - Repo: `github.com/waefrebeorn/WuBuZephyr`, branch `main`.
 - Build: `gcc -O2 -std=c11 -Wall -Wextra -o zephyr c11/zephyr.c c11/zephyr_png.c c11/zephyr_main.c -lm -I c11`
   (or `make` in `c11/`). No dependencies beyond libm.
-- Self-test: `./zephyr test` → `test PASS` (SNR table must stay identical;
+- Self-test: `./zephyr test` → `test PASS` (SNR table changed deliberately at row126 ladder default fft2048->1024: v2@512 21.44, @1024 24.05; legacy PNG byte-parity for fixed params is the hard gate;
   legacy tile byte-parity is a hard gate).
 - Rectify regression suite: `sh tools/rectify_suite.sh ./zephyr`
   → `SUITE checks=N fails=0` required before keeping any rectify change.
@@ -42,7 +42,7 @@ repair to JPEG-survivable grey spectral posters. Full measured record:
   ladder), `atmos-encode/decode`, `quat-encode/decode`, `quat-vision`.
 - `c11/zephyr_png.c` — own PNG writer/reader. **Write paths are fclose-
   checked (row110): never bypass `zephyr_png_write_gen`/`zy_close_write`.**
-- `docs/CATALOG.md` rows 1–125 are the ground truth. `docs/STRATEGIES.md`
+- `docs/CATALOG.md` rows 1–126 are the ground truth. `docs/STRATEGIES.md`
   tiers, `docs/IMAGE_COMPRESSION.md` gauntlet, `docs/AUDIT_25.md`,
   `docs/SELF_IMPROVEMENT_25.md` process record. README “Current state”
   section is kept in sync.
