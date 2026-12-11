@@ -1996,31 +1996,39 @@ hull_done:;
         }
     }
     {   /* label-rotation normalization: quadrant labels (and 2-corner
-           templates) can come out rotated when the photo is strongly
-           rotated or the quadrant split skews. The 4 found points are
-           right; rotate the LABEL assignment (cyclic, preserves order) to
-           the rotation where poster-down (BL/BR row) points most toward
-           photo-down. Identity for upright photos (all prior sims). */
-        int bestrot = 0; double bestdy = -1e30;
+           templates, hull quads) can come out rotated when the photo is
+           strongly rotated. The 4 found points are right; rotate the LABEL
+           assignment (cyclic, preserves order) to the rotation whose
+           top/left edge-length ratio matches the poster pc ratio
+           (rotation-invariant; the old poster-down-dy criterion picks the
+           wrong rotation for landscape posters rotated past atan(H/W),
+           measured 38deg on a 1.57-aspect poster). 180deg twins (same
+           ratio) tie-break by poster-down dy. Identity for upright. */
+        double pc_ratio = hypot(pc[1][0]-pc[0][0], pc[1][1]-pc[0][1]) / hypot(pc[2][0]-pc[0][0], pc[2][1]-pc[0][1]);
+        double rot_score[4], rot_dy[4];
+        static const int cyc[4] = {0,1,3,2};
         for (int rot = 0; rot < 4; ++rot) {
-            /* label L(rot, corner c): mapping corner->point index:
-               rot0: TL0 TR1 BL2 BR3; rot1(cw): TL=oldBL TR=oldTL BL=oldBR BR=oldTR ... */
-            int idx[4];
-            for (int c = 0; c < 4; ++c) idx[c] = (c + rot) % 4; /* cyclic shift on (TL,TR,BR,BL) order below */
-            /* our fp order is TL,TR,BL,BR; cyclic order is TL->TR->BR->BL = indices 0,1,3,2 */
-            static const int cyc[4] = {0,1,3,2};
             double P[4][2];
             for (int k = 0; k < 4; ++k) { int src = cyc[(k + rot) % 4]; P[cyc[k]][0] = fp[src][0]; P[cyc[k]][1] = fp[src][1]; }
-            (void)idx;
-            double dy = (P[2][1] + P[3][1]) * 0.5 - (P[0][1] + P[1][1]) * 0.5;
-            if (dy > bestdy) { bestdy = dy; bestrot = rot; }
+            double top = hypot(P[1][0]-P[0][0], P[1][1]-P[0][1]);
+            double left = hypot(P[2][0]-P[0][0], P[2][1]-P[0][1]);
+            rot_score[rot] = (left > 1 && top > 1) ? fabs(log((top / left) / pc_ratio)) : 1e30;
+            rot_dy[rot] = (P[2][1] + P[3][1]) * 0.5 - (P[0][1] + P[1][1]) * 0.5;
         }
+        /* axis first (rot0/2 vs rot1/3): aspect distinguishes the axis by a
+           wide margin (log ratio^2) even under perspective; dy then picks
+           within the axis (180 twins). Perspective shifts individual
+           scores ~0.2, so a tight global tie window mis-picks (measured). */
+        int axis = (rot_score[0] < rot_score[1] && rot_score[0] < rot_score[3]) ||
+                   (rot_score[2] < rot_score[1] && rot_score[2] < rot_score[3]) ? 0 : 1;
+        int bestrot = axis; double bestdy = -1e30;
+        for (int rot = axis; rot < 4; rot += 2)
+            if (rot_dy[rot] > bestdy) { bestdy = rot_dy[rot]; bestrot = rot; }
         if (bestrot) {
-            static const int cyc[4] = {0,1,3,2};
             double P[4][2];
             for (int k = 0; k < 4; ++k) { int src = cyc[(k + bestrot) % 4]; P[cyc[k]][0] = fp[src][0]; P[cyc[k]][1] = fp[src][1]; }
             memcpy(fp, P, sizeof P);
-            fprintf(stderr, "rectify: label rotation normalized (rot %d, poster-down dy %.0f)\n", bestrot, bestdy);
+            fprintf(stderr, "rectify: label rotation normalized (rot %d, aspect %.3f vs poster %.3f, dy %.0f)\n", bestrot, rot_score[bestrot], pc_ratio, bestdy);
         }
     }
     /* cross-check refinement (ZXing): vertical scan fixes y, then a

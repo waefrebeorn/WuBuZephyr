@@ -210,7 +210,7 @@ Env knobs (decode): `ZY_GL_TOL` (early-stop tolerance, default 0.01),
 `ZY_DEBUG_FLUX=1` (onset diagnostics; output-neutral since the audit),
 `ZY_RECTIFY_BLUR=1` (halftone descreen pre-blur for rectify).
 
-## Current state (measured, catalog rows 25-92)
+## Current state (measured, catalog rows 25-104)
 
 Every v2 tile now carries **vision furniture** in decoder-free zones
 (zero measured damage: test SNRs and legacy bytes identical):
