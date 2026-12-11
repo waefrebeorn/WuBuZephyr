@@ -173,6 +173,11 @@ def apply_dy_rule(pts):
 coords['rot38-hull'] = apply_dy_rule(coords['rot38-hull'])
 coords['rot215-hull'] = apply_dy_rule(coords['rot215-hull'])
 
+# skew: extreme foreshortening (quadrant mid-finder impostor case, row107)
+photoS, hS = warp_photo(POST_B, [(300, 200), (2600, 900), (2700, 2100), (250, 2900)], (4400, 3100), 5, 1.4, 78)
+photoS.save(os.path.join(A, 'skew.png'))
+coords['skew'] = truths(hS, 3488, 2280, 160)
+
 with open(os.path.join(A, 'coords.json'), 'w') as f:
     json.dump(coords, f, indent=1)
 print('assets done:', sorted(coords.keys()))

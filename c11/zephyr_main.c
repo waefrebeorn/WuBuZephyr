@@ -2050,9 +2050,89 @@ hull_done:;
             }
         }
     }
+    {   /* mid-agreement substitution audit: under extreme skew a mid-edge
+           finder can win a corner quadrant over the true corner (measured:
+           BL pick = LM finder, 1283px off, quad validation green because
+           the wrong quad keeps poster-like ratios). Independent signal:
+           build H per trial substitution (corner c <- unused top cluster),
+           score by predicted-mid agreement with clusters; accept only a
+           decisive improvement. Engages only when 1..3 mids match (0 =
+           pre-mid-finder poster, 4 = quad already consistent). */
+        double mids_p[4][2] = {{CW / 2.0, pc[0][1]}, {CW / 2.0, pc[2][1]}, {pc[0][0], CH / 2.0}, {pc[1][0], CH / 2.0}};
+        double mtol = 0.05 * (pw + ph) * 0.5;
+        for (int round = 0; round < 2; ++round) {
+            /* score current fp */
+            double base_sc = 0; int base_m = 0;
+            {
+                double A2[8][9];
+                for (int i = 0; i < 4; ++i) {
+                    double x = pc[i][0], y = pc[i][1], X = fp[i][0], Y = fp[i][1];
+                    double *r0 = A2[2*i], *r1 = A2[2*i+1];
+                    r0[0]=x; r0[1]=y; r0[2]=1; r0[3]=0; r0[4]=0; r0[5]=0; r0[6]=-X*x; r0[7]=-X*y; r0[8]=X;
+                    r1[0]=0; r1[1]=0; r1[2]=0; r1[3]=x; r1[4]=y; r1[5]=1; r1[6]=-Y*x; r1[7]=-Y*y; r1[8]=Y;
+                }
+                double hv2[8];
+                if (zy_solve8(A2, hv2)) break;
+                for (int mi = 0; mi < 4; ++mi) {
+                    double den = hv2[6]*mids_p[mi][0] + hv2[7]*mids_p[mi][1] + 1.0;
+                    if (fabs(den) < 1e-9) { base_sc += mtol; continue; }
+                    double pxp = (hv2[0]*mids_p[mi][0] + hv2[1]*mids_p[mi][1] + hv2[2]) / den;
+                    double pyp = (hv2[3]*mids_p[mi][0] + hv2[4]*mids_p[mi][1] + hv2[5]) / den;
+                    double bd = mtol;
+                    for (size_t ci = 0; ci < ncl; ++ci) {
+                        if (cls[ci].n < 3) continue;
+                        double dd = hypot(cls[ci].x - pxp, cls[ci].y - pyp);
+                        if (dd < bd) bd = dd;
+                    }
+                    base_sc += bd; if (bd < mtol) base_m++;
+                }
+            }
+            if (base_m < 1 || base_m >= 4) break;
+            int bc = -1; size_t bk = 0; double best_sc2 = 1e30; int best_m = -1;
+            for (int c = 0; c < 4; ++c) for (size_t k = 0; k < ncl && k < 24; ++k) {
+                if (cls[k].n < 3) continue;
+                int near_used = 0;
+                for (int q5 = 0; q5 < 4; ++q5)
+                    if (hypot(cls[k].x - fp[q5][0], cls[k].y - fp[q5][1]) < 40) near_used = 1;
+                if (near_used) continue;
+                double tfp[4][2]; memcpy(tfp, fp, sizeof tfp);
+                tfp[c][0] = cls[k].x; tfp[c][1] = cls[k].y;
+                double A2[8][9];
+                for (int i = 0; i < 4; ++i) {
+                    double x = pc[i][0], y = pc[i][1], X = tfp[i][0], Y = tfp[i][1];
+                    double *r0 = A2[2*i], *r1 = A2[2*i+1];
+                    r0[0]=x; r0[1]=y; r0[2]=1; r0[3]=0; r0[4]=0; r0[5]=0; r0[6]=-X*x; r0[7]=-X*y; r0[8]=X;
+                    r1[0]=0; r1[1]=0; r1[2]=0; r1[3]=x; r1[4]=y; r1[5]=1; r1[6]=-Y*x; r1[7]=-Y*y; r1[8]=Y;
+                }
+                double hv2[8];
+                if (zy_solve8(A2, hv2)) continue;
+                double sc = 0; int mm2 = 0;
+                for (int mi = 0; mi < 4; ++mi) {
+                    double den = hv2[6]*mids_p[mi][0] + hv2[7]*mids_p[mi][1] + 1.0;
+                    if (fabs(den) < 1e-9) { sc += mtol; continue; }
+                    double pxp = (hv2[0]*mids_p[mi][0] + hv2[1]*mids_p[mi][1] + hv2[2]) / den;
+                    double pyp = (hv2[3]*mids_p[mi][0] + hv2[4]*mids_p[mi][1] + hv2[5]) / den;
+                    double bd = mtol;
+                    for (size_t ci = 0; ci < ncl; ++ci) {
+                        if (cls[ci].n < 3) continue;
+                        double dd = hypot(cls[ci].x - pxp, cls[ci].y - pyp);
+                        if (dd < bd) bd = dd;
+                    }
+                    sc += bd; if (bd < mtol) mm2++;
+                }
+                if (sc < best_sc2) { best_sc2 = sc; bc = c; bk = k; best_m = mm2; }
+            }
+            if (bc >= 0 && best_m > base_m && best_sc2 < 0.6 * base_sc) {
+                fprintf(stderr, "rectify: mid-audit substitutes corner %d (%.0f,%.0f)->(%.0f,%.0f) score %.0f->%.0f matched %d->%d\n",
+                        bc, fp[bc][0], fp[bc][1], cls[bk].x, cls[bk].y, base_sc, best_sc2, base_m, best_m);
+                fp[bc][0] = cls[bk].x; fp[bc][1] = cls[bk].y;
+            } else break;
+        }
+    }
     /* cross-check refinement (ZXing): vertical scan fixes y, then a
-       horizontal re-scan at the new y fixes x; two passes */
-    for (int q3 = 0; q3 < 4; ++q3) {
+       horizontal re-scan at the new y fixes x; two passes.
+       ZY_RECTIFY_NOXCHECK=1 skips (A/B measurement, row107). */
+    for (int q3 = 0; q3 < 4 && !getenv("ZY_RECTIFY_NOXCHECK"); ++q3) {
         for (int pass = 0; pass < 2; ++pass) {
             double nc2;
             int xi = (int)(fp[q3][0] + 0.5), yi = (int)(fp[q3][1] + 0.5);

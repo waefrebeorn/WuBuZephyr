@@ -28,6 +28,7 @@ check() { # name tol
     harshFA-rot) photo="$A/harshFA.png" ;;
     rot38-hull) photo="$A/rot38.png" ;;
     rot215-hull) photo="$A/rot215.png" ;;
+    skew) photo="$A/skew.png" ;;
   esac
   [ -f "$photo" ] || return 0
   out=$("$BIN" rectify "$photo" /tmp/suite_rect.png "$side" 2>&1)
@@ -52,6 +53,7 @@ check harshFA-rot 10
 check twofinder 12
 check rot38-hull 12
 check rot215-hull 12
+check skew 12
 echo "SUITE checks=$checks fails=$fails"
 if [ "$checks" -eq 0 ]; then echo "SUITE ERROR: no sims found (false-green guard)"; exit 2; fi
 exit $fails
