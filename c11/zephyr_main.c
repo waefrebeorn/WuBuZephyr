@@ -1612,6 +1612,170 @@ retry_scan:;
        which re-snaps any true finders a false eviction removed). */
     if (have == 4) {
         const int ea[4] = {0, 1, 2, 0}, eb[4] = {1, 3, 3, 2}; /* top,right,bottom,left; TL,TR,BL,BR */
+        /* hull rescue (row102): at flagship scale a destroyed corner lets a
+           mid-edge finder (or strong content cluster) win its quadrant.
+           On validation failure, search quadruples of convex-hull points of
+           the top clusters for the poster-geometry-matching quad (opp/asp
+           ratios + mid-finder agreement); adopt if clearly better. Labelling
+           is fixed downstream by rotation norm + handedness check. */
+        {
+            double pe0_[4];
+            for (int e = 0; e < 4; ++e) pe0_[e] = hypot(pc[eb[e]][0] - pc[ea[e]][0], pc[eb[e]][1] - pc[ea[e]][1]);
+            double o1 = 0, o2 = 0, as0 = 0;
+            {   /* current quad ratios */
+                double fe_[4];
+                for (int e = 0; e < 4; ++e) fe_[e] = hypot(fp[eb[e]][0] - fp[ea[e]][0], fp[eb[e]][1] - fp[ea[e]][1]);
+                o1 = (fe_[0]/fe_[2])/(pe0_[0]/pe0_[2]); o2 = (fe_[3]/fe_[1])/(pe0_[3]/pe0_[1]); as0 = (fe_[0]/fe_[3])/(pe0_[0]/pe0_[3]);
+            }
+            int cur_bad = !(o1 > 0.62 && o1 < 1.62 && o2 > 0.62 && o2 < 1.62 && as0 > 0.62 && as0 < 1.62);
+            if (cur_bad) {
+                /* monotone-chain hull over top-cluster centres */
+                double hx[64], hy[64]; int nh = 0;
+                for (int i = 0; i < ntop && nh < 64; ++i) { hx[nh] = cls[i].x; hy[nh] = cls[i].y; nh++; }
+                for (int i = 1; i < nh; ++i) { double tx = hx[i], ty = hy[i]; int j = i - 1; while (j >= 0 && hx[j] > tx) { hx[j+1] = hx[j]; hy[j+1] = hy[j]; j--; } hx[j+1] = tx; hy[j+1] = ty; }
+                double stx[80], sty[80]; int nst = 0;
+                /* lower+upper into one array without sifting collinear edge points hard */
+                double allx[128], ally[128]; int na = 0;
+                for (int pass = 0; pass < 2; ++pass) {
+                    int i0 = pass == 0 ? 0 : nh - 2, i1 = pass == 0 ? nh - 1 : -1;
+                    int step = pass == 0 ? 1 : -1;
+                    for (int i = i0; step > 0 ? i <= i1 : i >= i1; i += step) {
+                        while (nst >= 2) {
+                            double cr = (stx[nst-1]-stx[nst-2]) * (hy[i]-sty[nst-2]) - (sty[nst-1]-sty[nst-2]) * (hx[i]-stx[nst-2]);
+                            if (cr <= 0) break;
+                            nst--;
+                        }
+                        stx[nst] = hx[i]; sty[nst] = hy[i]; nst++;
+                    }
+                    int keep_from = pass == 0 ? 0 : 1;
+                    for (int i = keep_from; i < nst; ++i) { allx[na] = stx[i]; ally[na] = sty[i]; na++; }
+                    nst = 0;
+                }
+                double best_sc = 1e30; double best_q[4][2]; int have_hull = 0;
+                if (na >= 4 && na <= 40) {
+                    for (int i1 = 0; i1 < na; ++i1) for (int i2 = i1+1; i2 < na; ++i2)
+                    for (int i3 = i2+1; i3 < na; ++i3) for (int i4 = i3+1; i4 < na; ++i4) {
+                        double qx_[4] = {allx[i1], allx[i2], allx[i3], allx[i4]};
+                        double qy_[4] = {ally[i1], ally[i2], ally[i3], ally[i4]};
+                        double cxq = (qx_[0]+qx_[1]+qx_[2]+qx_[3]) / 4, cyq = (qy_[0]+qy_[1]+qy_[2]+qy_[3]) / 4;
+                        /* order by angle around centroid */
+                        double ang[4]; int ord4[4] = {0,1,2,3};
+                        for (int k = 0; k < 4; ++k) ang[k] = atan2(qy_[k]-cyq, qx_[k]-cxq);
+                        for (int a2 = 0; a2 < 4; ++a2) for (int b2 = a2+1; b2 < 4; ++b2) if (ang[ord4[b2]] < ang[ord4[a2]]) { int tt = ord4[a2]; ord4[a2] = ord4[b2]; ord4[b2] = tt; }
+                        double ox_[4], oy_[4];
+                        for (int k = 0; k < 4; ++k) { ox_[k] = qx_[ord4[k]]; oy_[k] = qy_[ord4[k]]; }
+                        /* cyclic edges (angle order is CCW in math coords, CW visually with y down — ratios symmetric) */
+                        double ee[4];
+                        for (int k = 0; k < 4; ++k) ee[k] = hypot(ox_[(k+1)%4]-ox_[k], oy_[(k+1)%4]-oy_[k]);
+                        if (ee[0] < 10 || ee[1] < 10 || ee[2] < 10 || ee[3] < 10) continue;
+                        /* quad area sanity vs poster fraction */
+                        double area = 0;
+                        for (int k = 0; k < 4; ++k) area += ox_[k] * oy_[(k+1)%4] - ox_[(k+1)%4] * oy_[k];
+                        if (fabs(area) < 0.04 * pw * ph) continue;
+                        for (int rot = 0; rot < 2; ++rot) {
+                            /* rot0: ee[0],ee[2] = horizontal pair; rot1: ee[1],ee[3] */
+                            double h1 = rot ? ee[1] : ee[0], h2 = rot ? ee[3] : ee[2];
+                            double v1 = rot ? ee[0] : ee[1], v2 = rot ? ee[2] : ee[3];
+                            double O1 = (h1/h2) / (pe0_[0]/pe0_[2]);
+                            double O2 = (v1/v2) / (pe0_[3]/pe0_[1]);
+                            double AS = (h1/v1) / (pe0_[0]/pe0_[3]);
+                            if (!(O1 > 0.65 && O1 < 1.55 && O2 > 0.65 && O2 < 1.55 && AS > 0.65 && AS < 1.55)) continue;
+                            double dev = fabs(log(O1)) + fabs(log(O2)) + fabs(log(AS));
+                            /* mid agreement: homography pc->quad (cyclic order mapped to TL,TR,BR,BL by rotation norm later; use angle-order quad corners as TL,TR,BR,BL approx via nearest pc corner matching not needed: score = predicted edge-midpoints (segment midpoints of quad edges) vs clusters */
+                            double ms = 0;
+                            for (int k = 0; k < 4; ++k) {
+                                double mxp = 0.5 * (ox_[k] + ox_[(k+1)%4]), myp = 0.5 * (oy_[k] + oy_[(k+1)%4]);
+                                double bd = 1e18;
+                                for (int ci = 0; ci < ntop; ++ci) {
+                                    double dd = hypot(cls[ci].x - mxp, cls[ci].y - myp);
+                                    if (dd < bd) bd = dd;
+                                }
+                                if (bd > 300) bd = 300;
+                                ms += bd;
+                            }
+                            double tot = dev + ms / 2000.0;
+                            if (tot < best_sc) {
+                                best_sc = tot; have_hull = 1;
+                                /* store in (TL,TR,BR,BL) order as-is; rotation norm fixes labelling */
+                                for (int k = 0; k < 4; ++k) { best_q[k][0] = ox_[k]; best_q[k][1] = oy_[k]; }
+                            }
+                        }
+                    }
+                }
+                if (!have_hull) {
+                    /* pair cascade (row102): corners may be DESTROYED (no
+                       clusters -> hull has nothing to form). Choose the
+                       surviving pick-pair whose best template (edge/diagonal
+                       constructions) predicts mid-edge positions closest to
+                       top-24 clusters; evict the other two picks and let the
+                       label-free 2-corner hypothesis machinery (with its
+                       re-detection snaps) finish. */
+                    double wvp = hypot(pc[1][0]-pc[0][0], pc[1][1]-pc[0][1]);
+                    double whp = hypot(pc[2][0]-pc[0][0], pc[2][1]-pc[0][1]);
+                    double rp = whp / wvp;
+                    double best_pair_sc = 1e30; int bp0 = -1, bp1 = -1;
+                    for (int i1 = 0; i1 < 4; ++i1) for (int i2 = i1+1; i2 < 4; ++i2) {
+                        if (bestd[i1] <= 0 || bestd[i2] <= 0) continue;
+                        double F1x = fp[i1][0], F1y = fp[i1][1], F2x = fp[i2][0], F2y = fp[i2][1];
+                        double elen = hypot(F2x-F1x, F2y-F1y);
+                        if (elen < 50) continue;
+                        double ux = (F2x-F1x)/elen, uy = (F2y-F1y)/elen;
+                        double pair_best = 1e30;
+                        for (int h = 0; h < 8; ++h) {
+                            double cq[4][2];
+                            if (h < 4) {
+                                double offmag = (h < 2) ? wvp * (elen / whp) : whp * (elen / wvp);
+                                double sgn = (h == 0 || h == 2) ? 1.0 : -1.0;
+                                double ox = -uy * offmag * sgn, oy = ux * offmag * sgn;
+                                cq[0][0]=F1x; cq[0][1]=F1y; cq[1][0]=F2x; cq[1][1]=F2y;
+                                cq[2][0]=F2x+ox; cq[2][1]=F2y+oy; cq[3][0]=F1x+ox; cq[3][1]=F1y+oy;
+                            } else {
+                                int sw = h >= 6;
+                                double Px = sw ? F2x : F1x, Py = sw ? F2y : F1y;
+                                double Rx = sw ? F1x : F2x, Ry = sw ? F1y : F2y;
+                                double dx = Rx-Px, dy = Ry-Py;
+                                double rr = whp / wvp;
+                                double s = (h & 1) ? -1.0 : 1.0;
+                                double d2 = 1.0 + rr*rr;
+                                double ax = (dx + s*rr*dy)/d2, ay = (dy - s*rr*dx)/d2;
+                                cq[0][0]=Px; cq[0][1]=Py; cq[1][0]=Px+ax; cq[1][1]=Py+ay;
+                                cq[2][0]=Rx; cq[2][1]=Ry; cq[3][0]=Rx-ax; cq[3][1]=Ry-ay;
+                            }
+                            double ms = 0;
+                            for (int k = 0; k < 4; ++k) {
+                                double mxp = 0.5*(cq[k][0]+cq[(k+1)%4][0]), myp = 0.5*(cq[k][1]+cq[(k+1)%4][1]);
+                                double bd = 1e18;
+                                for (int ci = 0; ci < ntop; ++ci) {
+                                    double dd = hypot(cls[ci].x-mxp, cls[ci].y-myp);
+                                    if (dd < bd) bd = dd;
+                                }
+                                if (bd > 300) bd = 300;
+                                ms += bd;
+                            }
+                            if (ms < pair_best) pair_best = ms;
+                        }
+                        (void)rp;
+                        if (pair_best < best_pair_sc) { best_pair_sc = pair_best; bp0 = i1; bp1 = i2; }
+                    }
+                    if (bp0 >= 0) {
+                        for (int k = 0; k < 4; ++k) if (k != bp0 && k != bp1) { bestd[k] = -1; bests[k] = 0; }
+                        have = 2;
+                        fprintf(stderr, "rectify: pair cascade to quadrants %d+%d (mid-agreement %.0f); 2-corner hypotheses\n", bp0, bp1, best_pair_sc);
+                        goto hull_done;
+                    }
+                }
+                if (have_hull) {
+                    /* angle order starts at -pi from centroid: leftmost point ≈ TL or BL; rotation norm + handedness downstream fix labels */
+                    fp[0][0] = best_q[0][0]; fp[0][1] = best_q[0][1];
+                    fp[1][0] = best_q[1][0]; fp[1][1] = best_q[1][1];
+                    fp[2][0] = best_q[3][0]; fp[2][1] = best_q[3][1];
+                    fp[3][0] = best_q[2][0]; fp[3][1] = best_q[2][1];
+                    fprintf(stderr, "rectify: hull rescue adopted quad (score %.3f) over invalid quadrant picks\n", best_sc);
+                    /* skip guard loop: have stays 4, validation will pass downstream (guard re-checks; mark by jumping via flag) */
+                    goto hull_done;
+                }
+            }
+        }
         for (int viter = 0; viter < 3 && have >= 3; ++viter) {
             double qx[4], qy[4];
             for (int k = 0; k < 4; ++k) { qx[k] = fp[k][0]; qy[k] = fp[k][1]; }
@@ -1631,8 +1795,55 @@ retry_scan:;
             double asp = (fe[0] / fe[3]) / (pe[0] / pe[3]);
             int pass = (asp > 0.62 && asp < 1.62) && (have == 3 || (opp1 > 0.62 && opp1 < 1.62 && opp2 > 0.62 && opp2 < 1.62));
             if (pass) break;
-            int worst = -1; double wstr = 1e30;
-            for (int k = 0; k < 4; ++k) if (bestd[k] > 0 && bests[k] < wstr) { wstr = bests[k]; worst = k; }
+            /* eviction scored by mid-finder agreement (row95 method): for each
+               candidate corner, complete the quad by parallelogram, solve its
+               homography, predict the 4 mid-edge finder positions, score =
+               sum of capped distances to nearest clusters. Strength alone
+               misranks (measured flagship diag sim: true TR evicted, then
+               mids poisoned hypothesis snaps). Strength breaks ties. */
+            int worst = -1; double wscore = 1e30; double wstr = 1e30;
+            for (int cand = 0; cand < 4; ++cand) {
+                if (bestd[cand] <= 0) continue;
+                double tqx[4], tqy[4];
+                for (int k = 0; k < 4; ++k) { tqx[k] = fp[k][0]; tqy[k] = fp[k][1]; }
+                if (have == 4) {
+                    int op = cand ^ 3, a1 = -1, a2 = -1;
+                    for (int k = 0; k < 4; ++k) if (k != cand && k != op) { if (a1 < 0) a1 = k; else a2 = k; }
+                    tqx[cand] = tqx[a1] + tqx[a2] - tqx[op];
+                    tqy[cand] = tqy[a1] + tqy[a2] - tqy[op];
+                }
+                double Hz[8][9];
+                for (int i2 = 0; i2 < 4; ++i2) {
+                    double px_ = pc[i2][0], py_ = pc[i2][1], PX = tqx[i2], PY = tqy[i2];
+                    double *r0 = Hz[2 * i2], *r1 = Hz[2 * i2 + 1];
+                    r0[0] = px_; r0[1] = py_; r0[2] = 1; r0[3] = 0; r0[4] = 0; r0[5] = 0; r0[6] = -PX * px_; r0[7] = -PX * py_; r0[8] = PX;
+                    r1[0] = 0; r1[1] = 0; r1[2] = 0; r1[3] = px_; r1[4] = py_; r1[5] = 1; r1[6] = -PY * px_; r1[7] = -PY * py_; r1[8] = PY;
+                }
+                double hv2[8];
+                for (int i2 = 0; i2 < 8; ++i2) hv2[i2] = Hz[i2][8];
+                double mscore = 1e9;
+                if (zy_solve8(Hz, hv2) == 0) {
+                    static const int mp_[4][2] = {{0,1},{2,3},{0,2},{1,3}};
+                    mscore = 0;
+                    for (int mi3 = 0; mi3 < 4; ++mi3) {
+                        double mxp = 0.5 * (pc[mp_[mi3][0]][0] + pc[mp_[mi3][1]][0]);
+                        double myp = 0.5 * (pc[mp_[mi3][0]][1] + pc[mp_[mi3][1]][1]);
+                        double den = hv2[6] * mxp + hv2[7] * myp + 1.0;
+                        double Xp = (hv2[0] * mxp + hv2[1] * myp + hv2[2]) / den;
+                        double Yp = (hv2[3] * mxp + hv2[4] * myp + hv2[5]) / den;
+                        double bd = 1e18;
+                        for (size_t ci = 0; ci < (size_t)ntop; ++ci) { /* top-24 strongest only: all-cluster distance saturates inside poster content (row102 measurement) */
+                            double dd = hypot(cls[ci].x - Xp, cls[ci].y - Yp);
+                            if (dd < bd) bd = dd;
+                        }
+                        if (bd > 400) bd = 400;
+                        mscore += bd;
+                    }
+                }
+                if (mscore < wscore - 1e-9 || (fabs(mscore - wscore) <= 1e-9 && bests[cand] < wstr)) {
+                    wscore = mscore; wstr = bests[cand]; worst = cand;
+                }
+            }
             if (worst < 0) break;
             fprintf(stderr, "rectify: quad validation failed (opp %.2f/%.2f asp %.2f have=%d); evicting weakest quadrant %d pick (%.0f,%.0f)\n",
                     opp1, opp2, asp, have, worst, fp[worst][0], fp[worst][1]);
@@ -1640,6 +1851,7 @@ retry_scan:;
             have = 0; for (int q2 = 0; q2 < 4; ++q2) if (bestd[q2] > 0) have++;
         }
     }
+hull_done:;
     int miss_list[2]; int nmiss = 0;
     if (have == 3) {
         /* one finder destroyed (e.g. specular glare washout, measured harshFB):
