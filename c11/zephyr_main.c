@@ -2204,6 +2204,29 @@ static int do_rectify(const char *photo_path, const char *out_png, const char *s
     int deblur_try = 0, deblur_nbest = 0, median_tried = 0, radial_try = 0, radial_active = 0;
     int deblur_L[8], deblur_A[8];
     float *lum_orig = NULL;
+    /* row142: impulse-noise gate (see notes): clean photos measure
+       0.00000 outlier fraction, SP2% 0.0140, SP8% 0.0565. Median pass
+       up front when fraction > 0.004; lum_orig saved pristine. */
+    if (!getenv("ZY_RECTIFY_NOMEDIAN") && !lum_orig) {
+        float *medtmp = malloc(sizeof(float) * (size_t)pw * ph);
+        if (medtmp) {
+            zy_median3_plane(lum, medtmp, pw, ph);
+            size_t ndev = 0;
+            for (size_t i2 = 0; i2 < (size_t)pw * ph; ++i2) if (fabsf(lum[i2] - medtmp[i2]) > 0.4f) ndev++;
+            double frac = (double)ndev / ((double)pw * ph);
+            if (frac > 0.004) {
+                fprintf(stderr, "rectify: impulse noise detected (%.4f outlier fraction); median prefilter\n", frac);
+                lum_orig = malloc(sizeof(float) * (size_t)pw * ph);
+                if (lum_orig) {
+                    memcpy(lum_orig, lum, sizeof(float) * (size_t)pw * ph);
+                    median_tried = 1;
+                    thr = zy_median_apply(lum, lum_orig, px, pw, ph, pnch, maxv);
+                    thr_primary = thr;
+                }
+            }
+            free(medtmp);
+        }
+    }
 retry_scan:;
     ZyCand *cands = NULL; size_t nc = 0, ccap = 0;
     int *runs = malloc(sizeof(int) * (pw + 2));
