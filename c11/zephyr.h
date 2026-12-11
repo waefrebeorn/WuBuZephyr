@@ -57,6 +57,7 @@ extern const ZyResRung zy_res_ladder[];
 extern const int zy_res_ladder_n;
 int zephyr_ladder_fft(int res); /* matched n_fft for a tile edge */
 /* defaults: 48 kHz, 4 s, res 1024, n_fft 1024 (ladder-matched), v2 */
+void zy_fft_run(float *re, float *im, int n, int inverse); /* row129: shared radix-2 FFT */
 void zephyr_default_params(ZephyrParams *p);
 
 /* Encode mono float samples (any length; trimmed/padded to duration*sr)

@@ -1720,6 +1720,170 @@ static int zy_h_solve(const double pc[4][2], const double fp[4][2], double hv[8]
     return zy_solve8(A2, hv);
 }
 
+
+/* ---- row129: motion-deblur acceptance search (failure-path only) ----
+   When finder isolation fails outright (motion-blurred photo), search
+   (L, angle) by Wiener-deblurring the luminance plane and counting
+   1:1:3:1:1 scan clusters -- the rectify stage-1 scorer. The basin is
+   wide (measured +-2px length, +-10deg all rectify exact on L25), so a
+   coarse grid suffices; final acceptance is the normal isolation +
+   row117 audit pipeline on the deblurred image (never the count). */
+static void zy_wiener_plane(const float *src, float *dst, int W, int H, int L, double angdeg, double nsr) {
+    int FW = 1, FH = 1;
+    while (FW < W) FW <<= 1;
+    while (FH < H) FH <<= 1;
+    /* pad to next pow2 >= dim+2L guard handled by pow2 size itself */
+    size_t N = (size_t)FW * FH;
+    float *re = calloc(N, sizeof(float)), *im = calloc(N, sizeof(float));
+    float *tr = malloc(sizeof(float) * FH), *ti = malloc(sizeof(float) * FH);
+    float *col = malloc(sizeof(float) * FW), *coli = malloc(sizeof(float) * FW);
+    if (!re || !im || !tr || !ti || !col || !coli) { free(re); free(im); free(tr); free(ti); free(col); free(coli); memcpy(dst, src, sizeof(float) * (size_t)W * H); return; }
+    for (int y = 0; y < H; ++y) memcpy(re + (size_t)y * FW, src + (size_t)y * W, sizeof(float) * W);
+    for (int y = 0; y < FH; ++y) zy_fft_run(re + (size_t)y * FW, im + (size_t)y * FW, FW, 0);
+    for (int x = 0; x < FW; ++x) {
+        for (int y = 0; y < FH; ++y) { tr[y] = re[(size_t)y * FW + x]; ti[y] = im[(size_t)y * FW + x]; }
+        zy_fft_run(tr, ti, FH, 0);
+        for (int y = 0; y < FH; ++y) { re[(size_t)y * FW + x] = tr[y]; im[(size_t)y * FW + x] = ti[y]; }
+    }
+    double ca = cos(angdeg * 3.141592653589793 / 180.0), sa = sin(angdeg * 3.141592653589793 / 180.0);
+    for (int y = 0; y < FH; ++y) {
+        double fy = (y <= FH / 2) ? (double)y / FH : (double)(y - FH) / FH;
+        for (int x = 0; x < FW; ++x) {
+            double fx = (x <= FW / 2) ? (double)x / FW : (double)(x - FW) / FW;
+            double proj = L * (fx * ca + fy * sa);
+            double Hk = (fabs(proj) < 1e-9) ? 1.0 : sin(3.141592653589793 * proj) / (3.141592653589793 * proj);
+            double w = Hk / (Hk * Hk + nsr);
+            size_t i = (size_t)y * FW + x;
+            re[i] *= (float)w; im[i] *= (float)w;
+        }
+    }
+    for (int x = 0; x < FW; ++x) {
+        for (int y = 0; y < FH; ++y) { tr[y] = re[(size_t)y * FW + x]; ti[y] = im[(size_t)y * FW + x]; }
+        zy_fft_run(tr, ti, FH, 1);
+        for (int y = 0; y < FH; ++y) { re[(size_t)y * FW + x] = tr[y]; im[(size_t)y * FW + x] = ti[y]; }
+    }
+    for (int y = 0; y < FH; ++y) zy_fft_run(re + (size_t)y * FW, im + (size_t)y * FW, FW, 1);
+    for (int y = 0; y < H; ++y) memcpy(dst + (size_t)y * W, re + (size_t)y * FW, sizeof(float) * W);
+    free(re); free(im); free(tr); free(ti); free(col); free(coli);
+}
+/* strong-cluster count: same 1:1:3:1:1 scan + 40px-grid clustering as
+   do_rectify (condensed: count clusters with >=3 members). */
+static int zy_scan_strong(const float *lum, int W, int H, float thr) {
+    int *runs = malloc(sizeof(int) * (size_t)(W + 2));
+    float *cx = NULL, *cy = NULL; size_t nc = 0, cap = 0;
+    if (!runs) return 0;
+    for (int y = 0; y < H; y += 2) {
+        const float *row = lum + (size_t)y * W;
+        int ns = 0; runs[ns++] = 0;
+        for (int x = 1; x < W; ++x) if ((row[x] < thr) != (row[x-1] < thr)) runs[ns++] = x;
+        runs[ns++] = W;
+        int fd = (row[0] < thr) ? 1 : 0;
+        for (int i = 0; i + 4 < ns; ++i) {
+            int isd = (i % 2 == 0) ? fd : !fd;
+            if (!isd) continue;
+            int l1 = runs[i+1]-runs[i], l2 = runs[i+2]-runs[i+1], l3 = runs[i+3]-runs[i+2], l4 = runs[i+4]-runs[i+3], l5 = runs[i+5]-runs[i+4];
+            if (l1 <= 0 || l2 <= 0 || l3 <= 0 || l4 <= 0 || l5 <= 0) continue;
+            double tot = l1 + l2 + l3 + l4 + l5, e = tot / 7.0;
+            if (e < 4.0) continue;
+            if (fabs(l1-e) < e*0.6 && fabs(l2-e) < e*0.6 && fabs(l3-3*e) < e*1.2 && fabs(l4-e) < e*0.6 && fabs(l5-e) < e*0.6) {
+                if (nc == cap) { cap = cap ? cap * 2 : 1024; cx = realloc(cx, cap * sizeof(float)); cy = realloc(cy, cap * sizeof(float)); }
+                cx[nc] = (float)(runs[i] + l1 + l2 + l3 * 0.5); cy[nc] = (float)y; nc++;
+            }
+        }
+    }
+    free(runs);
+    typedef struct { float x, y; int n; } Cl2;
+    Cl2 *cls = NULL; size_t ncl = 0, ccap2 = 0;
+    float *sx = NULL, *sy = NULL;
+    for (size_t i = 0; i < nc; ++i) {
+        int gx = (int)(cx[i] / 40), gy = (int)(cy[i] / 40), found = -1;
+        for (size_t j = 0; j < ncl; ++j)
+            if (abs((int)(cls[j].x / 40) - gx) <= 1 && abs((int)(cls[j].y / 40) - gy) <= 1 &&
+                fabsf(cls[j].x - cx[i]) < 60 && fabsf(cls[j].y - cy[i]) < 60) { found = (int)j; break; }
+        if (found < 0) {
+            if (ncl == ccap2) { ccap2 = ccap2 ? ccap2 * 2 : 64; cls = realloc(cls, ccap2 * sizeof *cls); sx = realloc(sx, ccap2 * sizeof(float)); sy = realloc(sy, ccap2 * sizeof(float)); }
+            found = (int)ncl++; cls[found] = (Cl2){cx[i], cy[i], 0}; sx[found] = 0; sy[found] = 0;
+        }
+        cls[found].n++; sx[found] += cx[i]; sy[found] += cy[i];
+        cls[found].x = sx[found] / cls[found].n; cls[found].y = sy[found] / cls[found].n;
+    }
+    free(cx); free(cy); free(sx); free(sy);
+    int strong = 0;
+    for (size_t j = 0; j < ncl; ++j) if (cls[j].n >= 3) strong++;
+    free(cls);
+    return strong;
+}
+
+
+/* row129 stage 1: coarse (L,ang) grid on lum, ranked by strong-cluster
+   count; fills diverse top cells. Returns count (0 = none plausible). */
+static int zy_deblur_stage1(const float *lum, int pw, int ph, unsigned total,
+                            int *L_out, int *A_out) {
+    /* half-res scoring (row129 speed, measured): 2x2 box downsample,
+       kernel lengths halve; full L = 2*L2+1 approx on apply. 4x fewer
+       FFT points + 4x scan cost vs full-res grid. */
+    int hw = pw / 2, hh = ph / 2;
+    float *hl = malloc(sizeof(float) * (size_t)hw * hh);
+    float *dl = malloc(sizeof(float) * (size_t)hw * hh);
+    if (!hl || !dl) { free(hl); free(dl); return 0; }
+    for (int y = 0; y < hh; ++y)
+        for (int x = 0; x < hw; ++x) {
+            const float *r0 = lum + (size_t)(2*y) * pw + 2*x, *r1 = r0 + pw;
+            hl[(size_t)y * hw + x] = 0.25f * (r0[0] + r0[1] + r1[0] + r1[1]);
+        }
+    unsigned htotal = (unsigned)hw * hh;
+    typedef struct { int L, A, sc; } Cand;
+    Cand all[256]; int na = 0;
+    for (int ang = 0; ang < 180; ang += 10)
+        for (int L2 = 5; L2 <= 17; L2 += 2) {
+            zy_wiener_plane(hl, dl, hw, hh, L2, (double)ang, 0.01);
+            unsigned h2[256]; memset(h2, 0, sizeof h2);
+            for (size_t i2 = 0; i2 < (size_t)hw * hh; ++i2) { int b = (int)(dl[i2] * 255.0f); if (b > 255) b = 255; if (b < 0) b = 0; h2[b]++; }
+            unsigned acc3 = 0, t53 = htotal / 20, t603 = htotal * 3 / 5; int p53 = 0, p603 = 255, seen3 = 0;
+            for (int b = 0; b < 256; ++b) { acc3 += h2[b]; if (!seen3 && acc3 >= t53) { p53 = b; seen3 = 1; } if (acc3 >= t603) { p603 = b; break; } }
+            float t2 = ((p53 + p603) * 0.5f) / 255.0f;
+            int sc = zy_scan_strong(dl, hw, hh, t2);
+            if (na < 256) all[na++] = (Cand){2 * L2 + 1, ang, sc};
+        }
+    free(hl); free(dl);
+    for (int i2 = 0; i2 < na; ++i2) for (int j2 = i2 + 1; j2 < na; ++j2)
+        if (all[j2].sc > all[i2].sc) { Cand t = all[i2]; all[i2] = all[j2]; all[j2] = t; }
+    int nb = 0;
+    for (int i2 = 0; i2 < na && nb < 8; ++i2) {
+        if (all[i2].sc < 5) break;
+        int dup = 0;
+        for (int k2 = 0; k2 < nb; ++k2)
+            if (abs(all[i2].L - L_out[k2]) <= 6 && abs(all[i2].A - A_out[k2]) <= 20) dup = 1;
+        if (dup) continue;
+        fprintf(stderr, "rectify: deblur candidate %d: L=%d ang=%d strong=%d\n", nb, all[i2].L, all[i2].A, all[i2].sc);
+        L_out[nb] = all[i2].L; A_out[nb] = all[i2].A; nb++;
+    }
+    return nb;
+}
+/* row129 apply: Wiener-deblur lum in place from lum_orig + each px
+   channel (warp output sharp too); returns fresh p5/p60 threshold. */
+static float zy_deblur_apply(float *lum, const float *lum_orig, uint16_t *px, int pw, int ph,
+                             int pnch, float maxv, int L, int A2) {
+    zy_wiener_plane(lum_orig, lum, pw, ph, L, (double)A2, 0.01);
+    float *pl = malloc(sizeof(float) * (size_t)pw * ph), *pd = malloc(sizeof(float) * (size_t)pw * ph);
+    if (pl && pd) {
+        for (int cc = 0; cc < pnch; ++cc) {
+            for (size_t i2 = 0; i2 < (size_t)pw * ph; ++i2) pl[i2] = px[i2 * pnch + cc] / maxv;
+            zy_wiener_plane(pl, pd, pw, ph, L, (double)A2, 0.01);
+            for (size_t i2 = 0; i2 < (size_t)pw * ph; ++i2) {
+                float v = pd[i2] * maxv; if (v < 0) v = 0; if (v > maxv) v = maxv;
+                px[i2 * pnch + cc] = (uint16_t)(v + 0.5f);
+            }
+        }
+    }
+    free(pl); free(pd);
+    unsigned h2[256]; memset(h2, 0, sizeof h2);
+    for (size_t i2 = 0; i2 < (size_t)pw * ph; ++i2) { int b = (int)(lum[i2] * 255.0f); if (b > 255) b = 255; if (b < 0) b = 0; h2[b]++; }
+    unsigned acc3 = 0, tt = (unsigned)pw * ph, t53 = tt / 20, t603 = tt * 3 / 5; int p53 = 0, p603 = 255, seen3 = 0;
+    for (int b = 0; b < 256; ++b) { acc3 += h2[b]; if (!seen3 && acc3 >= t53) { p53 = b; seen3 = 1; } if (acc3 >= t603) { p603 = b; break; } }
+    return ((p53 + p603) * 0.5f) / 255.0f;
+}
+
 static int do_rectify(const char *photo_path, const char *out_png, const char *sidecar_path) {
     uint16_t *px = NULL; int pw = 0, ph = 0, pnch = 0, pdepth = 8;
     if (zephyr_png_read_gen(photo_path, &px, &pw, &ph, &pnch, &pdepth)) {
@@ -1812,6 +1976,10 @@ static int do_rectify(const char *photo_path, const char *out_png, const char *s
        The p5/p60 midpoint measured correct on every sim; keep it. */
     int scan_attempt = 0;
     float thr_primary = thr;
+    /* row129 deblur search state (failure-path only) */
+    int deblur_try = 0, deblur_nbest = 0;
+    int deblur_L[8], deblur_A[8];
+    float *lum_orig = NULL;
 retry_scan:;
     ZyCand *cands = NULL; size_t nc = 0, ccap = 0;
     int *runs = malloc(sizeof(int) * (pw + 2));
@@ -2334,6 +2502,25 @@ hull_done:;
             free(cls); cls = NULL;
             goto retry_scan;
         }
+        /* row129: motion-deblur acceptance search (trigger 1: isolation
+           failed outright). Stage 1 ranks (L,ang) cells by strong-cluster
+           count; stage 2 retries the full pipeline per candidate. */
+        if (!getenv("ZY_RECTIFY_NODEBLUR") && deblur_try == 0 && !lum_orig) {
+            fprintf(stderr, "rectify: isolation failed; motion-deblur search (coarse grid)...\n");
+            deblur_nbest = zy_deblur_stage1(lum, pw, ph, total, deblur_L, deblur_A);
+            if (deblur_nbest > 0) lum_orig = malloc(sizeof(float) * (size_t)pw * ph);
+            if (lum_orig) memcpy(lum_orig, lum, sizeof(float) * (size_t)pw * ph);
+        }
+        if (lum_orig && deblur_try < deblur_nbest) {
+            int L = deblur_L[deblur_try], A2 = deblur_A[deblur_try];
+            fprintf(stderr, "rectify: deblur retry %d/%d with L=%d ang=%d\n", deblur_try + 1, deblur_nbest, L, A2);
+            deblur_try++;
+            thr = zy_deblur_apply(lum, lum_orig, px, pw, ph, pnch, maxv, L, A2);
+            thr_primary = thr; scan_attempt = 0;
+            free(cls); cls = NULL;
+            goto retry_scan;
+        }
+        if (lum_orig) { memcpy(lum, lum_orig, sizeof(float) * (size_t)pw * ph); free(lum_orig); lum_orig = NULL; }
         fprintf(stderr, "rectify: could not isolate 4 corner finders (%d quadrants, %zu clusters)\n", have, ncl);
         free(cls); free(lum); free(px); return 1;
     }
@@ -2612,6 +2799,24 @@ hull_done:;
                 for (int q6 = 0; q6 < 4; ++q6) fp_locked[q6] = 0;
             } else {
                 fprintf(stderr, "rectify: impostor audit abstained (total %.2f, allok %d)\n", totN, allok);
+                /* row129 trigger 2: settled-but-wrong quad (motion blur):
+                   audit abstained with a poor total -> deblur search and
+                   retry the whole pipeline on the deblurred image. */
+                if (!getenv("ZY_RECTIFY_NODEBLUR") && totN < 2.0 && deblur_try == 0 && !lum_orig) {
+                    fprintf(stderr, "rectify: settled quad rejected (audit total %.2f); motion-deblur search...\n", totN);
+                    deblur_nbest = zy_deblur_stage1(lum, pw, ph, total, deblur_L, deblur_A);
+                    if (deblur_nbest > 0) lum_orig = malloc(sizeof(float) * (size_t)pw * ph);
+                    if (lum_orig) memcpy(lum_orig, lum, sizeof(float) * (size_t)pw * ph);
+                }
+                if (lum_orig && deblur_try < deblur_nbest && !allok) {
+                    int L = deblur_L[deblur_try], A2 = deblur_A[deblur_try];
+                    fprintf(stderr, "rectify: deblur retry %d/%d with L=%d ang=%d\n", deblur_try + 1, deblur_nbest, L, A2);
+                    deblur_try++;
+                    thr = zy_deblur_apply(lum, lum_orig, px, pw, ph, pnch, maxv, L, A2);
+                    thr_primary = thr; scan_attempt = 0;
+                    free(cls); cls = NULL;
+                    goto retry_scan;
+                }
             }
         }
     }

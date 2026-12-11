@@ -64,7 +64,7 @@ static const ZFFT *zy_fft_tab(int n)
     return NULL;
 }
 
-static void fft_run(float *re, float *im, int n, int inverse)
+void zy_fft_run(float *re, float *im, int n, int inverse) /* row129: exported for rectify deblur search */
 {
     const ZFFT *T = (n >= 4 && (n & (n - 1)) == 0) ? zy_fft_tab(n) : NULL;
     if (!T) {
@@ -271,7 +271,7 @@ static int stft_run(const float *y, size_t len, int n_fft, int hop, Spec *sp)
             float v = (idx >= 0 && (size_t)idx < len) ? y[idx] : 0.0f;
             re[i] = v * win[i]; im[i] = 0.0f;
         }
-        fft_run(re, im, n_fft, 0);
+        zy_fft_run(re, im, n_fft, 0);
         for (int b = 0; b < bins; ++b) {
             float r = re[b], ii = im[b];
             float m = sqrtf(r * r + ii * ii);
@@ -309,7 +309,7 @@ static int stft_run_map(const float *y, size_t len, int n_fft, int frames, Spec 
             float v = (idx >= 0 && (size_t)idx < len) ? y[idx] : 0.0f;
             re[i] = v * win[i]; im[i] = 0.0f;
         }
-        fft_run(re, im, n_fft, 0);
+        zy_fft_run(re, im, n_fft, 0);
         for (int b = 0; b < bins; ++b) {
             float r = re[b], ii = im[b];
             float m = sqrtf(r * r + ii * ii);
@@ -347,7 +347,7 @@ static int istft_run_map(const Spec *sp, int n_fft, size_t out_len, float *out)
         }
         for (int b = bins; b < n_fft; ++b) { re[b] = 0.0f; im[b] = 0.0f; }
         for (int b = 1; b < n_fft / 2; ++b) { re[n_fft - b] = re[b]; im[n_fft - b] = -im[b]; }
-        fft_run(re, im, n_fft, 1);
+        zy_fft_run(re, im, n_fft, 1);
         for (int i = 0; i < n_fft; ++i) {
             double pos = startpos + (double)i;
             long base = (long)floor(pos);
@@ -385,7 +385,7 @@ static int istft_run(const Spec *sp, int n_fft, int hop, size_t out_len, float *
         for (int b = bins; b < n_fft; ++b) { re[b] = 0.0f; im[b] = 0.0f; }
         /* Hermitian completion for real output */
         for (int b = 1; b < n_fft / 2; ++b) { re[n_fft - b] = re[b]; im[n_fft - b] = -im[b]; }
-        fft_run(re, im, n_fft, 1);
+        zy_fft_run(re, im, n_fft, 1);
         for (int i = 0; i < n_fft; ++i) {
             long idx = (long)f * hop - pad + i;
             if (idx < 0 || (size_t)idx >= out_len) continue;
