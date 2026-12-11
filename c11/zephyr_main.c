@@ -506,7 +506,7 @@ static int zy_vk_init(void) {
     {
         ZVkShaderModuleCreateInfo smci = {15, 0, 0, sizeof(zy_radial_spv), zy_radial_spv};
         VkZKShaderModule mod = 0;
-        if (ZVK.CreateShaderModule(ZVK.dev, &smci, 0, &mod)) return 0;
+        { VkZKResult _r = ZVK.CreateShaderModule(ZVK.dev, &smci, 0, &mod); if(getenv("ZY_VK_DEBUG")) fprintf(stderr,"[vkfft] csm_small r=%d\n",(int)_r); if(_r) return 0; }
         ZVkDescBinding binds[2];
         for (int b = 0; b < 2; ++b) { binds[b].binding = (uint32_t)b; binds[b].descriptorType = 6; binds[b].count = 1; binds[b].stageFlags = 0x20; binds[b].pImmutable = 0; }
         ZVkDescSetLayoutCreateInfo dslci = {31, 0, 0, 2, binds};
@@ -543,8 +543,8 @@ int zy_vk_radial(const float *src, float *dst, int W, int H, float kc) {
         /* memory type search needs physical device props: stored at init in static */
         extern char *zy_vk_memprops(void);
         char *mp = zy_vk_memprops();
-        for (uint32_t m = 0; m < 32; ++m) { uint32_t pf = *(uint32_t *)(mp + 8 + (size_t)m * 8); if ((req.typeBits >> m & 1) && (pf & 2) && (pf & 4)) { mt = m; break; } }
-        if (mt == UINT32_MAX) for (uint32_t m = 0; m < 32; ++m) { uint32_t pf = *(uint32_t *)(mp + 8 + (size_t)m * 8); if ((req.typeBits >> m & 1) && (pf & 2)) { mt = m; break; } }
+        for (uint32_t m = 0; m < 32; ++m) { uint32_t pf = *(uint32_t *)(mp + 4 + (size_t)m * 8); if ((req.typeBits >> m & 1) && (pf & 2) && (pf & 4)) { mt = m; break; } }
+        if (mt == UINT32_MAX) for (uint32_t m = 0; m < 32; ++m) { uint32_t pf = *(uint32_t *)(mp + 4 + (size_t)m * 8); if ((req.typeBits >> m & 1) && (pf & 2)) { mt = m; break; } }
         if (mt == UINT32_MAX) goto fail;
         ZVkMemoryAllocateInfo mai = {5, 0, req.size, mt};
         if (ZVK.AllocateMemory(ZVK.dev, &mai, 0, &mems[b])) goto fail;
@@ -608,6 +608,217 @@ fail:
     return 0;
 }
 char *zy_vk_memprops(void) { return zy_vk_mpbuf; }
+
+/* ---- row160: Vulkan GPU batched-row FFT (rows158/159 spikes) ----
+   zy_vk_fft_rows(re, im, n, rows, inverse): n = 256/512/1024 (stockham.spv,
+   row158) or 4096 (fourstep_a/b.spv, row159); other n -> return 0 (CPU).
+   Context/pipelines built once; buffers per call. Any failure -> 0. */
+#include "zephyr_fft_spv.h"
+static struct { int tried, ok;
+    VkZKPipelineLayout pl1, pl2;
+    VkZKPipeline pipe_small, pipe_a, pipe_b;
+    VkZKDescriptorSetLayout dsl1, dsl2;
+    VkZKDescriptorPool dpool;
+    VkZKCommandPool cpool;
+    VkZKDescriptorSet set1, set2; /* persistent sets, re-bound per call (pool exhaustion fix) */
+    /* row160: persistent buffer cache keyed by byte size (alloc-per-call dominated) */
+    struct { uint64_t bytes; VkZKBuffer buf; VkZKDeviceMemory mem; int used; } bcache[6];
+} ZFFT;
+static int zy_vk_fft_init(void) {
+    if (getenv("ZY_VK_DEBUG")) fprintf(stderr, "[vkfft] init entered, radial_ok=%d\n", ZVK.ok);
+    if (ZFFT.tried) return ZFFT.ok;
+    ZFFT.tried = 1; ZFFT.ok = 0;
+    if (!zy_vk_init()) { if (getenv("ZY_VK_DEBUG")) fprintf(stderr,"[vkfft] radial init failed\n"); return 0; }
+#ifdef _WIN32
+    /* small (1 binding) */
+    {
+        ZVkShaderModuleCreateInfo smci = {15, 0, 0, sizeof(ZY_FFT_SPV), ZY_FFT_SPV};
+        VkZKShaderModule mod = 0;
+        { VkZKResult _r = ZVK.CreateShaderModule(ZVK.dev, &smci, 0, &mod); if(getenv("ZY_VK_DEBUG")) fprintf(stderr,"[vkfft] csm_small r=%d\n",(int)_r); if(_r) return 0; }
+        ZVkDescBinding bind = {0, 6, 1, 0x20, 0};
+        ZVkDescSetLayoutCreateInfo dslci = {31, 0, 0, 1, &bind};
+        if (ZVK.CreateDescriptorSetLayout(ZVK.dev, &dslci, 0, &ZFFT.dsl1)) { if(getenv("ZY_VK_DEBUG")) fprintf(stderr,"[vkfft] initfail#2\n"); return 0; }
+        if(getenv("ZY_VK_DEBUG")) fprintf(stderr,"[vkfft] pass#2\n");
+        ZVkPushRange pcr = {0x20, 0, 16};
+        ZVkPipelineLayoutCreateInfo plci = {30, 0, 0, 1, &ZFFT.dsl1, 1, &pcr};
+        if (ZVK.CreatePipelineLayout(ZVK.dev, &plci, 0, &ZFFT.pl1)) { if(getenv("ZY_VK_DEBUG")) fprintf(stderr,"[vkfft] initfail#3\n"); return 0; }
+        if(getenv("ZY_VK_DEBUG")) fprintf(stderr,"[vkfft] pass#3\n");
+        ZVkStageInfo stage = {5, 0, 0, 5, mod, "main", 0};
+        ZVkComputePipelineCreateInfo pci; memset(&pci, 0, sizeof pci);
+        pci.sType = 27; pci.stage = stage; pci.layout = ZFFT.pl1; pci.basePipeline = 0; pci.baseIndex = -1;
+        if (ZVK.CreateComputePipelines(ZVK.dev, 0, 1, &pci, 0, &ZFFT.pipe_small)) { if (getenv("ZY_VK_DEBUG")) fprintf(stderr,"[vkfft] pipe_small failed\n"); return 0; }
+        ZVkDescPoolSize psz = {6, 8};
+        ZVkDescPoolCreateInfo dpci = {47, 0, 0, 2, 1, &psz};
+        if (ZVK.CreateDescriptorPool(ZVK.dev, &dpci, 0, &ZFFT.dpool)) { if(getenv("ZY_VK_DEBUG")) fprintf(stderr,"[vkfft] initfail#4\n"); return 0; }
+        if(getenv("ZY_VK_DEBUG")) fprintf(stderr,"[vkfft] pass#4\n");
+        ZVkCommandPoolCreateInfo cpci = {38, 0, 1, ZVK.family};
+        if (ZVK.CreateCommandPool(ZVK.dev, &cpci, 0, &ZFFT.cpool)) { if(getenv("ZY_VK_DEBUG")) fprintf(stderr,"[vkfft] initfail#5\n"); return 0; }
+        if(getenv("ZY_VK_DEBUG")) fprintf(stderr,"[vkfft] pass#5\n");
+    }
+    /* four-step (2 bindings) */
+    {
+        ZVkShaderModuleCreateInfo smciA = {15, 0, 0, sizeof(ZY_FFT4A_SPV), ZY_FFT4A_SPV};
+        ZVkShaderModuleCreateInfo smciB = {15, 0, 0, sizeof(ZY_FFT4B_SPV), ZY_FFT4B_SPV};
+        VkZKShaderModule modA = 0, modB = 0;
+        if (ZVK.CreateShaderModule(ZVK.dev, &smciA, 0, &modA)) { if(getenv("ZY_VK_DEBUG")) fprintf(stderr,"[vkfft] initfail#6\n"); return 0; }
+        if(getenv("ZY_VK_DEBUG")) fprintf(stderr,"[vkfft] pass#6\n");
+        if (ZVK.CreateShaderModule(ZVK.dev, &smciB, 0, &modB)) { if(getenv("ZY_VK_DEBUG")) fprintf(stderr,"[vkfft] initfail#7\n"); return 0; }
+        if(getenv("ZY_VK_DEBUG")) fprintf(stderr,"[vkfft] pass#7\n");
+        ZVkDescBinding binds[2];
+        for (int b = 0; b < 2; ++b) { binds[b].binding = (uint32_t)b; binds[b].descriptorType = 6; binds[b].count = 1; binds[b].stageFlags = 0x20; binds[b].pImmutable = 0; }
+        ZVkDescSetLayoutCreateInfo dslci = {31, 0, 0, 2, binds};
+        if (ZVK.CreateDescriptorSetLayout(ZVK.dev, &dslci, 0, &ZFFT.dsl2)) { if(getenv("ZY_VK_DEBUG")) fprintf(stderr,"[vkfft] initfail#8\n"); return 0; }
+        if(getenv("ZY_VK_DEBUG")) fprintf(stderr,"[vkfft] pass#8\n");
+        ZVkPushRange pcr = {0x20, 0, 16};
+        ZVkPipelineLayoutCreateInfo plci = {30, 0, 0, 1, &ZFFT.dsl2, 1, &pcr};
+        if (ZVK.CreatePipelineLayout(ZVK.dev, &plci, 0, &ZFFT.pl2)) { if(getenv("ZY_VK_DEBUG")) fprintf(stderr,"[vkfft] initfail#9\n"); return 0; }
+        if(getenv("ZY_VK_DEBUG")) fprintf(stderr,"[vkfft] pass#9\n");
+        ZVkComputePipelineCreateInfo pci; memset(&pci, 0, sizeof pci);
+        ZVkStageInfo stA = {5, 0, 0, 5, modA, "main", 0};
+        ZVkStageInfo stB = {5, 0, 0, 5, modB, "main", 0};
+        pci.sType = 27; pci.stage = stA; pci.layout = ZFFT.pl2; pci.basePipeline = 0; pci.baseIndex = -1;
+        if (ZVK.CreateComputePipelines(ZVK.dev, 0, 1, &pci, 0, &ZFFT.pipe_a)) { if (getenv("ZY_VK_DEBUG")) fprintf(stderr,"[vkfft] pipe_a failed\n"); return 0; }
+        pci.stage = stB;
+        if (ZVK.CreateComputePipelines(ZVK.dev, 0, 1, &pci, 0, &ZFFT.pipe_b)) { if (getenv("ZY_VK_DEBUG")) fprintf(stderr,"[vkfft] pipe_b failed\n"); return 0; }
+    }
+    { ZVkDescSetAllocInfo ai = {48, 0, ZFFT.dpool, 1, &ZFFT.dsl1};
+      if (ZVK.AllocateDescriptorSets(ZVK.dev, &ai, &ZFFT.set1)) { if(getenv("ZY_VK_DEBUG")) fprintf(stderr,"[vkfft] initfail#10\n"); return 0; }
+        if(getenv("ZY_VK_DEBUG")) fprintf(stderr,"[vkfft] pass#10\n");
+      ZVkDescSetAllocInfo ai2 = {48, 0, ZFFT.dpool, 1, &ZFFT.dsl2};
+      if (ZVK.AllocateDescriptorSets(ZVK.dev, &ai2, &ZFFT.set2)) { if(getenv("ZY_VK_DEBUG")) fprintf(stderr,"[vkfft] initfail#11\n"); return 0; }
+        if(getenv("ZY_VK_DEBUG")) fprintf(stderr,"[vkfft] pass#11\n");
+    }
+    ZFFT.ok = 1;
+    return 1;
+#else
+    return 0;
+#endif
+}
+static int zy_vk_make_buf(uint64_t bytes, VkZKBuffer *buf, VkZKDeviceMemory *mem) {
+    for (int i = 0; i < 6; ++i)
+        if (ZFFT.bcache[i].bytes == bytes && ZFFT.bcache[i].buf && !ZFFT.bcache[i].used) { ZFFT.bcache[i].used = 1; *buf = ZFFT.bcache[i].buf; *mem = ZFFT.bcache[i].mem; return 2; /* cached; caller must NOT free */ }
+    ZVkBufferCreateInfo bci = {12, 0, 0, bytes, 0x20 | 0x2000, 0, 0, 0}; /* STORAGE|TRANSFER_DST|TRANSFER_SRC */
+    { VkZKResult _r = ZVK.CreateBuffer(ZVK.dev, &bci, 0, buf); if(getenv("ZY_VK_DEBUG")) fprintf(stderr,"[vkfft] makebuf create r=%d\n",(int)_r); if(_r) return 0; }
+    ZVkMemoryRequirements req; memset(&req, 0, sizeof req);
+    ZVK.GetBufferMemoryRequirements(ZVK.dev, *buf, &req);
+    char *mp = zy_vk_memprops();
+    uint32_t mt = UINT32_MAX;
+    for (uint32_t m = 0; m < 32; ++m) { uint32_t pf = *(uint32_t *)(mp + 4 + (size_t)m * 8); if ((req.typeBits >> m & 1) && (pf & 2) && (pf & 4)) { mt = m; break; } }
+    if (mt == UINT32_MAX) for (uint32_t m = 0; m < 32; ++m) { uint32_t pf = *(uint32_t *)(mp + 4 + (size_t)m * 8); if ((req.typeBits >> m & 1) && (pf & 2)) { mt = m; break; } }
+    if (mt == UINT32_MAX) return 0;
+    ZVkMemoryAllocateInfo mai = {5, 0, req.size, mt};
+    { VkZKResult _r = ZVK.AllocateMemory(ZVK.dev, &mai, 0, mem); if(getenv("ZY_VK_DEBUG")) fprintf(stderr,"[vkfft] makebuf alloc r=%d mt=%u\n",(int)_r,mt); if(_r) return 0; }
+    if (ZVK.BindBufferMemory(ZVK.dev, *buf, *mem, 0)) return 0;
+    for (int i = 0; i < 6; ++i)
+        if (!ZFFT.bcache[i].buf) { ZFFT.bcache[i].bytes = bytes; ZFFT.bcache[i].buf = *buf; ZFFT.bcache[i].mem = *mem; ZFFT.bcache[i].used = 1; break; }
+    return 1;
+}
+static int zy_vk_fft_submit(VkZKPipelineLayout pl, VkZKPipeline pipe, VkZKDescriptorSet dset,
+                            const uint32_t *pcv, uint32_t gx, uint32_t gy) {
+    ZVkCmdBufferAllocInfo cbai = {39, 0, ZFFT.cpool, 0, 1};
+    VkZKCommandBuffer cmd = 0;
+    if (ZVK.AllocateCommandBuffers(ZVK.dev, &cbai, &cmd)) return 0;
+    ZVkCmdBeginInfo bcbi = {42, 0, 1};
+    if(getenv("ZY_VK_DEBUG")) fprintf(stderr,"[vkfft] submit: begin cmd=%p pipe=%p pl=%p dset=%p gx=%u gy=%u\n",(void*)cmd,(void*)pipe,(void*)pl,(void*)dset,gx,gy);
+    ZVK.BeginCommandBuffer(cmd, &bcbi);
+    if(getenv("ZY_VK_DEBUG")) fprintf(stderr,"[vkfft] submit: began\n");
+    ZVK.CmdBindPipeline(cmd, 1, pipe);
+    VkZKDescriptorSet dss[1] = {dset};
+    ZVK.CmdBindDescriptorSets(cmd, 1, pl, 0, 1, dss, 0, 0);
+    if(getenv("ZY_VK_DEBUG")) fprintf(stderr,"[vkfft] submit: bound\n");
+    ZVK.CmdPushConstants(cmd, pl, 0x20, 0, 16, pcv);
+    ZVK.CmdDispatch(cmd, gx, gy, 1);
+    ZVK.EndCommandBuffer(cmd);
+    if(getenv("ZY_VK_DEBUG")) fprintf(stderr,"[vkfft] submit: recorded\n");
+    ZVkFenceInfo fci = {8, 0, 0}; VkZKFence fence = 0;
+    { VkZKResult _r = ZVK.CreateFence(ZVK.dev, &fci, 0, &fence); if(getenv("ZY_VK_DEBUG")) fprintf(stderr,"[vkfft] submit: fence r=%d fence=%p\n",(int)_r,(void*)fence); }
+    ZVkSubmitInfo subi; memset(&subi, 0, sizeof subi);
+    subi.sType = 4; subi.cmdCount = 1; subi.pCmds = &cmd;
+    if(getenv("ZY_VK_DEBUG")) fprintf(stderr,"[vkfft] submit: submitting queue=%p\n",(void*)ZVK.queue);
+    int rc = !ZVK.QueueSubmit(ZVK.queue, 1, &subi, fence);
+    if(getenv("ZY_VK_DEBUG")) fprintf(stderr,"[vkfft] submit: submitted rc=%d\n",rc);
+    if (rc) ZVK.WaitForFences(ZVK.dev, 1, &fence, 1, UINT64_MAX);
+    if (ZVK.DestroyFence) ZVK.DestroyFence(ZVK.dev, fence, 0);
+    return rc;
+}
+static void zy_vk_free_buf(VkZKBuffer *b, VkZKDeviceMemory *m) {
+    if (b && *b && ZVK.DestroyBuffer) ZVK.DestroyBuffer(ZVK.dev, *b, 0);
+    if (m && *m && ZVK.FreeMemory) ZVK.FreeMemory(ZVK.dev, *m, 0);
+    if (b) *b = 0; if (m) *m = 0;
+}
+/* GPU batched row FFTs on interleaved-copy planes. Returns 1 on success. */
+static int zy_vk_fft_rows(float *re, float *im, int n, int rows, int inverse) {
+    if (getenv("ZY_NOVULKAN") || getenv("ZY_NO_GPUFFT") || !getenv("ZY_GPUFFT")) return 0; /* row160: opt-in (per-call overhead measured slower end-to-end on deblur planes; kernels correct) */
+    if (!zy_vk_fft_init()) { if (getenv("ZY_VK_DEBUG")) fprintf(stderr, "[vkfft] init FAILED n=%d\n", n); return 0; }
+    int four = (n == 4096 || n == 2048);
+    if (!four && !(n == 256 || n == 512 || n == 1024)) return 0;
+    size_t NE = (size_t)rows * (size_t)n;
+    uint64_t bytes = (uint64_t)NE * 8;
+    VkZKBuffer bufs[2] = {0, 0}; VkZKDeviceMemory mems[2] = {0, 0};
+    int ok = 0;
+    if (!zy_vk_make_buf(bytes, &bufs[0], &mems[0])) { if(getenv("ZY_VK_DEBUG")) fprintf(stderr,"[vkfft] makebuf0 fail\n"); goto done; }
+    if (four && !zy_vk_make_buf(bytes, &bufs[1], &mems[1])) { if(getenv("ZY_VK_DEBUG")) fprintf(stderr,"[vkfft] makebuf1 fail\n"); goto done; }
+    {
+        void *ptr = 0;
+        if(getenv("ZY_VK_DEBUG")) fprintf(stderr,"[vkfft] failpoint: %s\n", "{cond[:60]}");
+        if (ZVK.MapMemory(ZVK.dev, mems[0], 0, bytes, 0, &ptr)) goto done;
+        float *fp = (float *)ptr;
+        for (size_t i = 0; i < NE; ++i) { fp[2 * i] = re[i]; fp[2 * i + 1] = im[i]; }
+        ZVkMappedRange rng = {34, 0, mems[0], 0, bytes};
+        if (ZVK.FlushMapped) ZVK.FlushMapped(ZVK.dev, 1, &rng);
+        ZVK.UnmapMemory(ZVK.dev, mems[0]);
+    }
+    {
+        VkZKDescriptorSet dset = four ? ZFFT.set2 : ZFFT.set1; /* persistent set, re-bound below */
+        ZVkDescBufferInfo dbi[2];
+        dbi[0].buffer = bufs[0]; dbi[0].offset = 0; dbi[0].range = bytes;
+        dbi[1].buffer = bufs[1]; dbi[1].offset = 0; dbi[1].range = bytes;
+        ZVkWriteDesc wr[2];
+        int nb = four ? 2 : 1;
+        for (int b = 0; b < nb; ++b) {
+            memset(&wr[b], 0, sizeof wr[b]);
+            wr[b].sType = 32; wr[b].dstSet = dset; wr[b].dstBinding = (uint32_t)b;
+            wr[b].count = 1; wr[b].descType = 6; wr[b].pBuffer = &dbi[b];
+        }
+        ZVK.UpdateDescriptorSets(ZVK.dev, nb, wr, 0, 0);
+        if (!four) {
+            uint32_t pcv[4] = {(uint32_t)n, (uint32_t)rows, (uint32_t)inverse, 0};
+            if(getenv("ZY_VK_DEBUG")) fprintf(stderr,"[vkfft] failpoint: %s\n", "{cond[:60]}");
+            if (!zy_vk_fft_submit(ZFFT.pl1, ZFFT.pipe_small, dset, pcv, (uint32_t)rows, 1)) goto done;
+        } else {
+            uint32_t n1 = (n == 4096) ? 64 : 32, n2 = (uint32_t)n / n1;
+            uint32_t bits = (n1 == 64) ? 6 : 5;
+            uint32_t pcv[4] = {n1, n2, (uint32_t)inverse, bits};
+            if(getenv("ZY_VK_DEBUG")) fprintf(stderr,"[vkfft] failpoint: %s\n", "{cond[:60]}");
+            if (!zy_vk_fft_submit(ZFFT.pl2, ZFFT.pipe_a, dset, pcv, n2, (uint32_t)rows)) goto done;
+            if(getenv("ZY_VK_DEBUG")) fprintf(stderr,"[vkfft] failpoint: %s\n", "{cond[:60]}");
+            if (!zy_vk_fft_submit(ZFFT.pl2, ZFFT.pipe_b, dset, pcv, n1, (uint32_t)rows)) goto done;
+        }
+    }
+    {
+        void *ptr = 0;
+        ZVkMappedRange rng = {34, 0, mems[0], 0, bytes};
+        if (ZVK.InvalidateMapped) ZVK.InvalidateMapped(ZVK.dev, 1, &rng);
+        if(getenv("ZY_VK_DEBUG")) fprintf(stderr,"[vkfft] failpoint: %s\n", "{cond[:60]}");
+        if (ZVK.MapMemory(ZVK.dev, mems[0], 0, bytes, 0, &ptr)) goto done;
+        float *fp = (float *)ptr;
+        for (size_t i = 0; i < NE; ++i) { re[i] = fp[2 * i]; im[i] = fp[2 * i + 1]; }
+        ZVK.UnmapMemory(ZVK.dev, mems[0]);
+    }
+    ok = 1;
+    if (getenv("ZY_VK_DEBUG")) fprintf(stderr, "[vkfft] rows n=%d rows=%d inv=%d four=%d OK\n", n, rows, inverse, four);
+done:
+    if (!ok) { ZFFT.ok = 0; ZVK.ok = 0; }
+    /* row160: release cache slots (buffers stay alive for reuse) */
+    for (int b = 0; b < 2; ++b) {
+        if (!bufs[b]) continue;
+        int cached = 0;
+        for (int i = 0; i < 6; ++i) if (ZFFT.bcache[i].buf == bufs[b]) { ZFFT.bcache[i].used = 0; cached = 1; break; }
+        if (!cached) zy_vk_free_buf(&bufs[b], &mems[b]);
+    }
+    return ok;
+}
+
 
 /* row140: radial undistort resample (photo pixel = undistorted model:
    out(ud) = src(ud * (1 + kc*r^2)), r normalised by half-diagonal-ish
@@ -2135,14 +2346,31 @@ static int zy_h_solve(const double pc[4][2], const double fp[4][2], double hv[8]
 static void zy_wiener_fwd(const float *src, int W, int H, float *re, float *im, int FW, int FH) {
     memset(im, 0, sizeof(float) * (size_t)FW * FH);
     for (int y = 0; y < H; ++y) memcpy(re + (size_t)y * FW, src + (size_t)y * W, sizeof(float) * W);
-    for (int y = 0; y < FH; ++y) zy_fft_run(re + (size_t)y * FW, im + (size_t)y * FW, FW, 0);
-    float *tr = malloc(sizeof(float) * FH), *ti = malloc(sizeof(float) * FH);
-    for (int x = 0; x < FW; ++x) {
-        for (int y = 0; y < FH; ++y) { tr[y] = re[(size_t)y * FW + x]; ti[y] = im[(size_t)y * FW + x]; }
-        zy_fft_run(tr, ti, FH, 0);
-        for (int y = 0; y < FH; ++y) { re[(size_t)y * FW + x] = tr[y]; im[(size_t)y * FW + x] = ti[y]; }
+    if (!zy_vk_fft_rows(re, im, FW, FH, 0)) /* row160 GPU row pass */
+        for (int y = 0; y < FH; ++y) zy_fft_run(re + (size_t)y * FW, im + (size_t)y * FW, FW, 0);
+    /* column pass: transpose to row-major, GPU/CPU rows, transpose back */
+    {
+        float *tr2 = malloc(sizeof(float) * (size_t)FW * FH), *ti2 = malloc(sizeof(float) * (size_t)FW * FH);
+        int col_done = 0;
+        if (tr2 && ti2) {
+            for (int x = 0; x < FW; ++x)
+                for (int y = 0; y < FH; ++y) { tr2[(size_t)x * FH + y] = re[(size_t)y * FW + x]; ti2[(size_t)x * FH + y] = im[(size_t)y * FW + x]; }
+            col_done = zy_vk_fft_rows(tr2, ti2, FH, FW, 0);
+            if (col_done)
+                for (int x = 0; x < FW; ++x)
+                    for (int y = 0; y < FH; ++y) { re[(size_t)y * FW + x] = tr2[(size_t)x * FH + y]; im[(size_t)y * FW + x] = ti2[(size_t)x * FH + y]; }
+        }
+        free(tr2); free(ti2);
+        if (!col_done) {
+            float *tr = malloc(sizeof(float) * FH), *ti = malloc(sizeof(float) * FH);
+            for (int x = 0; x < FW; ++x) {
+                for (int y = 0; y < FH; ++y) { tr[y] = re[(size_t)y * FW + x]; ti[y] = im[(size_t)y * FW + x]; }
+                zy_fft_run(tr, ti, FH, 0);
+                for (int y = 0; y < FH; ++y) { re[(size_t)y * FW + x] = tr[y]; im[(size_t)y * FW + x] = ti[y]; }
+            }
+            free(tr); free(ti);
+        }
     }
-    free(tr); free(ti);
 }
 static void zy_wiener_inv_apply(float *re, float *im, int FW, int FH, int L, double angdeg, double nsr, float *dst, int W, int H) {
     double ca = cos(angdeg * 3.141592653589793 / 180.0), sa = sin(angdeg * 3.141592653589793 / 180.0);
@@ -2157,15 +2385,32 @@ static void zy_wiener_inv_apply(float *re, float *im, int FW, int FH, int L, dou
             re[i] *= (float)w; im[i] *= (float)w;
         }
     }
-    float *tr = malloc(sizeof(float) * FH), *ti = malloc(sizeof(float) * FH);
-    for (int x = 0; x < FW; ++x) {
-        for (int y = 0; y < FH; ++y) { tr[y] = re[(size_t)y * FW + x]; ti[y] = im[(size_t)y * FW + x]; }
-        zy_fft_run(tr, ti, FH, 1);
-        for (int y = 0; y < FH; ++y) { re[(size_t)y * FW + x] = tr[y]; im[(size_t)y * FW + x] = ti[y]; }
+    /* row160: inverse column pass via transposed GPU rows (fallback CPU) */
+    {
+        float *tr2 = malloc(sizeof(float) * (size_t)FW * FH), *ti2 = malloc(sizeof(float) * (size_t)FW * FH);
+        int col_done = 0;
+        if (tr2 && ti2) {
+            for (int x = 0; x < FW; ++x)
+                for (int y = 0; y < FH; ++y) { tr2[(size_t)x * FH + y] = re[(size_t)y * FW + x]; ti2[(size_t)x * FH + y] = im[(size_t)y * FW + x]; }
+            col_done = zy_vk_fft_rows(tr2, ti2, FH, FW, 1);
+            if (col_done)
+                for (int x = 0; x < FW; ++x)
+                    for (int y = 0; y < FH; ++y) { re[(size_t)y * FW + x] = tr2[(size_t)x * FH + y]; im[(size_t)y * FW + x] = ti2[(size_t)x * FH + y]; }
+        }
+        free(tr2); free(ti2);
+        if (!col_done) {
+            float *tr = malloc(sizeof(float) * FH), *ti = malloc(sizeof(float) * FH);
+            for (int x = 0; x < FW; ++x) {
+                for (int y = 0; y < FH; ++y) { tr[y] = re[(size_t)y * FW + x]; ti[y] = im[(size_t)y * FW + x]; }
+                zy_fft_run(tr, ti, FH, 1);
+                for (int y = 0; y < FH; ++y) { re[(size_t)y * FW + x] = tr[y]; im[(size_t)y * FW + x] = ti[y]; }
+            }
+            free(tr); free(ti);
+        }
     }
-    for (int y = 0; y < FH; ++y) zy_fft_run(re + (size_t)y * FW, im + (size_t)y * FW, FW, 1);
+    if (!zy_vk_fft_rows(re, im, FW, FH, 1))
+        for (int y = 0; y < FH; ++y) zy_fft_run(re + (size_t)y * FW, im + (size_t)y * FW, FW, 1);
     for (int y = 0; y < H; ++y) memcpy(dst + (size_t)y * W, re + (size_t)y * FW, sizeof(float) * W);
-    free(tr); free(ti);
 }
 static void zy_wiener_plane(const float *src, float *dst, int W, int H, int L, double angdeg, double nsr) {
     int FW = 1, FH = 1;

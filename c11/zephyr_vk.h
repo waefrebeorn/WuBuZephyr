@@ -63,8 +63,8 @@ typedef struct { int32_t sType; const void *pNext; VkZKDescriptorSet dstSet; uin
 typedef struct { int32_t sType; const void *pNext; uint32_t flags; VkZKPhysicalDevice phys; } ZVkCmdPoolInfo_; /* placeholder unused */
 typedef struct { int32_t sType; const void *pNext; uint32_t flags; uint32_t family; } ZVkCommandPoolCreateInfo;
 typedef struct { int32_t sType; const void *pNext; VkZKCommandPool pool; int32_t level; uint32_t count; } ZVkCmdBufferAllocInfo;
-typedef struct { int32_t sType; const void *pNext; uint32_t flags; } ZVkCmdBeginInfo;
-typedef struct { int32_t sType; const void *pNext; uint32_t waitCount; const void *pWaits; uint32_t cmdCount; const VkZKCommandBuffer *pCmds; } ZVkSubmitInfo;
+typedef struct { int32_t sType; const void *pNext; uint32_t flags; const void *pInheritance; } ZVkCmdBeginInfo; /* row160: full VkCommandBufferBeginInfo layout */
+typedef struct { int32_t sType; const void *pNext; uint32_t waitCount; const void *pWaits; const uint32_t *pWaitMask; uint32_t cmdCount; const VkZKCommandBuffer *pCmds; uint32_t signalCount; const void *pSignals; } ZVkSubmitInfo; /* row160: full layout incl signal semaphores */ /* row160 fix: was missing pWaitDstStageMask (ABI shift crashed driver on submit) */
 typedef struct { int32_t sType; const void *pNext; VkZKDeviceMemory memory; uint64_t offset; uint64_t size; } ZVkMappedRange;
 typedef struct { int32_t sType; const void *pNext; uint32_t flags; } ZVkFenceInfo;
 
