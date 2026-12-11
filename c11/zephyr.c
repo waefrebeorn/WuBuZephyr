@@ -756,6 +756,53 @@ static void cividis_rgb(float x, float *r, float *g, float *b)
     *b = CIV[seg][2] + (CIV[seg + 1][2] - CIV[seg][2]) * fr;
 }
 
+/* viridis ramp (row149): canonical d3-scale-chromatic 256-entry table
+   anchors every 1/16 (440154..fde725), re-interpolated piecewise-linear. */
+static const float ZY_VIRIDIS[17][3] = {
+    {0.2667f, 0.0039f, 0.3294f}, {0.2824f, 0.0941f, 0.4157f},
+    {0.2784f, 0.1765f, 0.4824f}, {0.2588f, 0.2510f, 0.5255f},
+    {0.2314f, 0.3216f, 0.5451f}, {0.2000f, 0.3882f, 0.5529f},
+    {0.1725f, 0.4471f, 0.5569f}, {0.1490f, 0.5098f, 0.5569f},
+    {0.1294f, 0.5686f, 0.5490f}, {0.1216f, 0.6235f, 0.5333f},
+    {0.1529f, 0.6784f, 0.5059f}, {0.2392f, 0.7373f, 0.4549f},
+    {0.3608f, 0.7843f, 0.3882f}, {0.5059f, 0.8275f, 0.3020f},
+    {0.6667f, 0.8627f, 0.1961f}, {0.8353f, 0.8863f, 0.1020f},
+    {0.9922f, 0.9059f, 0.1451f},
+};
+static void viridis_rgb(float x, float *r, float *g, float *b)
+{
+    x = clampf(x, 0.0f, 1.0f) * 16.0f;
+    int i = (int)x; if (i > 15) i = 15;
+    float f = x - (float)i;
+    *r = ZY_VIRIDIS[i][0] + (ZY_VIRIDIS[i + 1][0] - ZY_VIRIDIS[i][0]) * f;
+    *g = ZY_VIRIDIS[i][1] + (ZY_VIRIDIS[i + 1][1] - ZY_VIRIDIS[i][1]) * f;
+    *b = ZY_VIRIDIS[i][2] + (ZY_VIRIDIS[i + 1][2] - ZY_VIRIDIS[i][2]) * f;
+}
+static float viridis_invert(float r, float g, float b)
+{
+    static float LUT[257][3];
+    static int built = 0;
+    if (!built) {
+        for (int i = 0; i <= 256; ++i)
+            viridis_rgb((float)i / 256.0f, &LUT[i][0], &LUT[i][1], &LUT[i][2]);
+        built = 1;
+    }
+    int best_i = 0;
+    float best_d = 1e30f;
+    for (int i = 0; i <= 256; ++i) {
+        float dr = LUT[i][0] - r, dg = LUT[i][1] - g, db = LUT[i][2] - b;
+        float d = dr * dr + dg * dg + db * db;
+        if (d < best_d) { best_d = d; best_i = i; }
+    }
+    int lo = best_i - 8 < 0 ? 0 : best_i - 8;
+    int hi = best_i + 8 > 256 ? 256 : best_i + 8;
+    for (int i = lo; i <= hi; ++i) {
+        float dr = LUT[i][0] - r, dg = LUT[i][1] - g, db = LUT[i][2] - b;
+        float d = dr * dr + dg * dg + db * db;
+        if (d < best_d) { best_d = d; best_i = i; }
+    }
+    return (float)best_i / 256.0f;
+}
 static float cividis_invert(float r, float g, float b)
 {
     static float LUT[257][3];
@@ -815,7 +862,7 @@ static void header_write(uint16_t *rgb, int w, int nch, float maxv, const Zephyr
     vals[6] = (uint16_t)((p->n_fft / 256) * sc + 0.5f);
     vals[7] = (uint16_t)(p->duration_secs * sc + 0.5f);
     vals[8] = (uint16_t)(nbands * sc + 0.5f);
-    vals[9] = (uint16_t)(((p->legacy ? 1 : 0) | ((p->gate_mode & 16) ? 2 : 0) | ((p->gate_mode & 32) ? 8 : 0) | ((p->gate_mode & 64) ? 4 : 0) | ((p->gl_iters > 15 ? 15 : p->gl_iters) << 4)) * sc + 0.5f);
+    vals[9] = (uint16_t)(((p->legacy ? 1 : 0) | ((p->gate_mode & 16) ? 2 : 0) | ((p->gate_mode & 32) ? 8 : 0) | ((p->gate_mode & 64) ? 4 : 0) | ((p->gate_mode & 16384) ? 256 : 0) | ((p->gl_iters > 15 ? 15 : p->gl_iters) << 4)) * sc + 0.5f); /* row149: bit8 (256) = viridis */
     vals[10] = (uint16_t)(((p->depth == 16 ? 1 : 0) | (p->pred ? 2 : 0) |
                            ((p->alpha_mode & 1) ? 4 : 0) | (p->channels >= 4 ? 8 : 0) |
                            ((p->gate_mode & 1) ? 16 : 0) | ((p->gate_mode & 2) ? 32 : 0) |
@@ -891,7 +938,7 @@ static int header_read(const uint16_t *rgb, int w, int nch, float maxv, ZephyrPa
         p->pred = (f2 & 2) ? 1 : 0;
         p->alpha_mode = (f2 & 4) ? 1 : 0;
         p->channels = (f2 & 8) ? 4 : 3;
-        p->gate_mode = ((f2 & 16) ? 1 : 0) | ((f2 & 32) ? 2 : 0) | ((f2 & 64) ? 4 : 0) | ((f2 & 128) ? 8 : 0) | ((vals[9] & 2) ? 16 : 0) | ((vals[9] & 8) ? 32 : 0) | ((vals[9] & 4) ? 64 : 0) | ((misc31 & 128) ? 128 : 0) | ((misc31 & 64) ? 256 : 0) | ((misc31 & 32) ? 512 : 0) | ((misc31 & 4) ? 1024 : 0) | ((misc31 & 16) ? 2048 : 0) | ((misc31 & 2) ? 4096 : 0) | ((misc31 & 8) ? 8192 : 0);
+        p->gate_mode = ((f2 & 16) ? 1 : 0) | ((f2 & 32) ? 2 : 0) | ((f2 & 64) ? 4 : 0) | ((f2 & 128) ? 8 : 0) | ((vals[9] & 2) ? 16 : 0) | ((vals[9] & 8) ? 32 : 0) | ((vals[9] & 4) ? 64 : 0) | ((misc31 & 128) ? 128 : 0) | ((misc31 & 64) ? 256 : 0) | ((misc31 & 32) ? 512 : 0) | ((misc31 & 4) ? 1024 : 0) | ((misc31 & 16) ? 2048 : 0) | ((misc31 & 2) ? 4096 : 0) | ((misc31 & 8) ? 8192 : 0) | ((vals[9] & 256) ? 16384 : 0);
     }
     return 1;
 }
@@ -994,6 +1041,7 @@ static int encode_core(const ZephyrParams *p_in, const float *samples, size_t n,
     if (p.gate_mode & 1024) p.gate_mode |= 4; /* readability pack implies basin-norm */
     if (p.gate_mode & 2048) p.gate_mode |= 32; /* cividis implies thermal RGBA */
     if (p.gate_mode & 8192) p.gate_mode |= 32; /* oklab-plasma implies thermal RGBA */
+    if (p.gate_mode & 16384) p.gate_mode |= 32; /* viridis implies thermal RGBA */
     float basin_win = (p.gate_mode & 1024) ? 50.0f : 100.0f;
     for (int k = 0; k < nb; ++k) {
         int y0, y1, b0, b1;
@@ -1154,6 +1202,7 @@ static int encode_core(const ZephyrParams *p_in, const float *samples, size_t n,
                         /* thermal identity: RGB = plasma(dbn) or cividis(dbn), A = phase angle */
                         float tr, tg, tb;
                         if (p.gate_mode & 8192) plasma_oklab_rgb(dbn, &tr, &tg, &tb);
+                        else if (p.gate_mode & 16384) viridis_rgb(dbn, &tr, &tg, &tb);
                         else if (p.gate_mode & 2048) cividis_rgb(dbn, &tr, &tg, &tb);
                         else plasma_rgb(dbn, &tr, &tg, &tb);
                         px[0] = (uint16_t)(tr * maxv + 0.5f);
@@ -1747,6 +1796,8 @@ static int decode_core(const ZephyrParams *p_in, const uint16_t *rgb, float *sam
                     if ((p.gate_mode & 32) && imgp3) {
                         dbn = (p.gate_mode & 8192)
                             ? plasma_oklab_invert(imgp[0][ii], imgp[1][ii], imgp[2][ii])
+                            : (p.gate_mode & 16384)
+                            ? viridis_invert(imgp[0][ii], imgp[1][ii], imgp[2][ii])
                             : (p.gate_mode & 2048)
                             ? cividis_invert(imgp[0][ii], imgp[1][ii], imgp[2][ii])
                             : plasma_invert(imgp[0][ii], imgp[1][ii], imgp[2][ii]);
