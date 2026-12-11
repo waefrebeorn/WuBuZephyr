@@ -84,7 +84,10 @@ Items marked DONE were implemented and measured in this audit round (bin48+).
     (libaom via pillow-avif-plugin preserves alpha) vs WebP-lossless.
 17. **Warmth strip is chroma**: 4:2:0 transport greys it out (vision q75
     checked the top strip only). Document as PNG/J444-only furniture.
-18. **RS-style cross-tile erasure coding**: octave companions + exact
+18b. **DONE — proportional cram bend** (bin51): Hamilton largest-remainder
+    scaling replaces the uniform cap raise; cascade tiers 23-24/12/6s
+    (was flat 17s); non-mixed sidecar identical vs casc36. Catalog row90.
+19b. **RS-style cross-tile erasure coding**: octave companions + exact
     fallback (rows 40/76) are 1+1 redundancy. True interleaved RS across
     tiles (CIRC, arXiv:2409.07429: tensor-product RS for burst loss in
     images) would recover *destroyed* tiles from survivors. Big feature;

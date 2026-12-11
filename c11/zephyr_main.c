@@ -836,9 +836,31 @@ static int do_gaad_shapes_encode(const char *in_wav, const char *out_png, Zephyr
                 capsum += gt_cap[i];
             }
             if (capsum < total_s) {
-                int bend = (total_s + gt_k - 1) / gt_k;
-                for (int i = 0; i < gt_k; ++i) if (gt_cap[i] < bend) gt_cap[i] = bend;
-                fprintf(stderr, "warning: golden-time cram bend (mixed-res caps raised)\n");
+                /* proportional bend (Hamilton largest-remainder apportionment):
+                   scale caps by total_s/capsum so area tiers survive cram
+                   (1024 leaves still get ~2x a 512 leaf). The old uniform
+                   raise flattened every cap to the same bend value. */
+                double scale = (double)total_s / (double)capsum;
+                double frac[512]; int newsum = 0;
+                for (int i = 0; i < gt_k; ++i) {
+                    double q = gt_cap[i] * scale;
+                    int fl = (int)q; if (fl < 1) fl = 1;
+                    frac[i] = q - (int)q;
+                    gt_cap[i] = fl; newsum += fl;
+                }
+                for (int rem2 = total_s - newsum; rem2 > 0; --rem2) {
+                    int bi = -1; double bf = -1.0;
+                    for (int i = 0; i < gt_k; ++i) if (frac[i] > bf) { bf = frac[i]; bi = i; }
+                    if (bi < 0) break;
+                    gt_cap[bi]++; frac[bi] = -1.0;
+                }
+                while (newsum > total_s) { /* floors+min-1 overshoot: trim largest cap, tail first */
+                    int bi = -1, bv = 0;
+                    for (int i = gt_k - 1; i >= 0; --i) if (gt_cap[i] > bv) { bv = gt_cap[i]; bi = i; }
+                    if (bi < 0 || gt_cap[bi] <= 1) break;
+                    gt_cap[bi]--; newsum--;
+                }
+                fprintf(stderr, "warning: golden-time cram bend (mixed-res caps scaled x%.2f proportionally)\n", scale);
             }
         } else {
             for (int i = 0; i < gt_k; ++i) gt_cap[i] = maxd;
