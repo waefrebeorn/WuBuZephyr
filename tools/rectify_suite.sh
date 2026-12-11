@@ -78,12 +78,12 @@ check twofinder 12
 check rot38-hull 12
 check rot215-hull 12
 check skew 12
-check_xfail hardsim 30
+check hardsim 30
 check scen_occlude 10
 check scen_curve 12
 check scen_lowlight 10
 check scen_glare 12
-check_xfail scen_gradient 10
+check scen_gradient 10
 check_xfail scen_motion 16
 echo "SUITE checks=$checks fails=$fails"
 if [ "$checks" -eq 0 ]; then echo "SUITE ERROR: no sims found (false-green guard)"; exit 2; fi

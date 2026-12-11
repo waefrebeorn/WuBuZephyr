@@ -1459,6 +1459,112 @@ static float zy_thr_retry(const unsigned *hist, unsigned total, int attempt, flo
 /* local peak template corr within +-win of a point (row116 trigger):
    true-but-misscaled corners peak nearby; impostor picks have no peak. */
 
+/* Perspective-aware finder-template scoring (row117, handoff queue #2):
+   Pearson corr of the 7x7 finder template sampled through a 2x2 Jacobian
+   J (poster units -> photo px) at a candidate centre, bilinear lum.
+   Row116's settled-corner trigger used a similarity template (uniform um +
+   rotation th from intact edges) and false-fired on correct-but-skewed
+   corners (skew 0.28) because a 3:1 perspective foreshortening is not a
+   similarity. With J = the homography Jacobian at that corner the same
+   template scores ~1.0 on every intact corner incl. skew (measured
+   offline, proto1/6) and ~0 on impostor picks. J must come from a
+   decent quad: scoring a point with J from a WRONG quad is
+   self-consistent garbage (true points in a wrong-quad Jacobian score
+   negative, measured) -- hence the affine-first phase in the audit. */
+static double zy_tmpl_corr(const float *lum, int pw, int ph, double cx, double cy,
+                           const double J[2][2], double u) {
+    double smp[49]; int ok = 1;
+    for (int iy = 0; iy < 7 && ok; ++iy) for (int ix = 0; ix < 7 && ok; ++ix) {
+        double dx = (ix - 3) * u, dy = (iy - 3) * u;
+        double X = cx + J[0][0] * dx + J[0][1] * dy;
+        double Y = cy + J[1][0] * dx + J[1][1] * dy;
+        if (X < 0 || Y < 0 || X > pw - 1.001 || Y > ph - 1.001) { ok = 0; break; }
+        int x0 = (int)X, y0 = (int)Y; double fx = X - x0, fy = Y - y0;
+        smp[iy * 7 + ix] = lum[(size_t)y0 * pw + x0] * (1 - fx) * (1 - fy)
+            + lum[(size_t)y0 * pw + x0 + 1] * fx * (1 - fy)
+            + lum[(size_t)(y0 + 1) * pw + x0] * (1 - fx) * fy
+            + lum[(size_t)(y0 + 1) * pw + x0 + 1] * fx * fy;
+    }
+    if (!ok) return -2.0;
+    double ms = 0; for (int k = 0; k < 49; ++k) ms += smp[k]; ms /= 49;
+    double num = 0, d1 = 0, d2 = 0;
+    for (int iy = 0; iy < 7; ++iy) for (int ix = 0; ix < 7; ++ix) {
+        int dark = (ix == 0 || ix == 6 || iy == 0 || iy == 6) || (ix >= 2 && ix <= 4 && iy >= 2 && iy <= 4);
+        double tv = dark ? -1.0 : 1.0;
+        double dv = smp[iy * 7 + ix] - ms;
+        num += tv * dv; d1 += dv * dv; d2 += tv * tv;
+    }
+    if (d1 <= 1e-12 || d2 <= 0) return -2.0;
+    return num / sqrt(d1 * d2);
+}
+/* homography pc->fp Jacobian at poster point (x,y); hv from zy_solve8 sys */
+static void zy_h_jac(const double hv[8], double x, double y, double J[2][2]) {
+    double den = hv[6] * x + hv[7] * y + 1.0;
+    if (fabs(den) < 1e-12) { J[0][0]=J[0][1]=J[1][0]=J[1][1]=0; return; }
+    double nx = hv[0] * x + hv[1] * y + hv[2], ny = hv[3] * x + hv[4] * y + hv[5];
+    J[0][0] = (hv[0] * den - nx * hv[6]) / (den * den);
+    J[0][1] = (hv[1] * den - nx * hv[7]) / (den * den);
+    J[1][0] = (hv[3] * den - ny * hv[6]) / (den * den);
+    J[1][1] = (hv[4] * den - ny * hv[7]) / (den * den);
+}
+/* grid peak of zy_tmpl_corr around (cx,cy) at given J; two-pass coarse+fine */
+static double zy_tmpl_peak(const float *lum, int pw, int ph, double cx, double cy,
+                           const double J[2][2], double u, double win, double step,
+                           double *ox, double *oy) {
+    double bestc = -9, bx = cx, by = cy;
+    for (double oy2 = -win; oy2 <= win; oy2 += step)
+        for (double ox2 = -win; ox2 <= win; ox2 += step) {
+            double cr = zy_tmpl_corr(lum, pw, ph, cx + ox2, cy + oy2, J, u);
+            if (cr > bestc) { bestc = cr; bx = cx + ox2; by = cy + oy2; }
+        }
+    double bc2 = -9, bx2 = bx, by2 = by;
+    for (double oy2 = -12; oy2 <= 12; oy2 += 2)
+        for (double ox2 = -12; ox2 <= 12; ox2 += 2) {
+            double cr = zy_tmpl_corr(lum, pw, ph, bx + ox2, by + oy2, J, u);
+            if (cr > bc2) { bc2 = cr; bx2 = bx + ox2; by2 = by + oy2; }
+        }
+    *ox = bx2; *oy = by2;
+    return bc2 > bestc ? bc2 : bestc;
+}
+/* top-K distinct template peaks (proto12): coarse grid, keep corr>0.3,
+   non-max suppression radius 60px, up to K sites (value+centre). Row117:
+   the single global peak can be a content spot that wins under a wrong
+   affine J while wrecking the quad; trying several sites and gating on
+   homography-J total corr finds the true finder among them. */
+static int zy_tmpl_sites(const float *lum, int pw, int ph, double cx, double cy,
+                         const double J[2][2], double u, double win, double step,
+                         int K, double *vals, double *pxs, double *pys) {
+    enum { MAXC = 10201 };
+    static double cv_[MAXC], cx_[MAXC], cy_[MAXC];
+    int n = 0;
+    for (double oy = -win; oy <= win && n < MAXC; oy += step)
+        for (double ox = -win; ox <= win && n < MAXC; ox += step) {
+            double cr = zy_tmpl_corr(lum, pw, ph, cx + ox, cy + oy, J, u);
+            if (cr > 0.3) { cv_[n] = cr; cx_[n] = cx + ox; cy_[n] = cy + oy; n++; }
+        }
+    for (int i = 1; i < n; ++i) { double v = cv_[i], X = cx_[i], Y = cy_[i]; int j = i - 1;
+        while (j >= 0 && cv_[j] < v) { cv_[j+1] = cv_[j]; cx_[j+1] = cx_[j]; cy_[j+1] = cy_[j]; --j; }
+        cv_[j+1] = v; cx_[j+1] = X; cy_[j+1] = Y; }
+    int m = 0;
+    for (int i = 0; i < n && m < K; ++i) {
+        int dup = 0;
+        for (int j = 0; j < m; ++j) if (hypot(cx_[i] - pxs[j], cy_[i] - pys[j]) < 60) { dup = 1; break; }
+        if (!dup) { vals[m] = cv_[i]; pxs[m] = cx_[i]; pys[m] = cy_[i]; m++; }
+    }
+    return m;
+}
+/* homography (zy_solve8 layout) pc[4] -> fp[4]; 0 ok */
+static int zy_h_solve(const double pc[4][2], const double fp[4][2], double hv[8]) {
+    double A2[8][9];
+    for (int i = 0; i < 4; ++i) {
+        double x = pc[i][0], y = pc[i][1], X = fp[i][0], Y = fp[i][1];
+        double *r0 = A2[2 * i], *r1 = A2[2 * i + 1];
+        r0[0]=x; r0[1]=y; r0[2]=1; r0[3]=0; r0[4]=0; r0[5]=0; r0[6]=-X*x; r0[7]=-X*y; r0[8]=X;
+        r1[0]=0; r1[1]=0; r1[2]=0; r1[3]=x; r1[4]=y; r1[5]=1; r1[6]=-Y*x; r1[7]=-Y*y; r1[8]=Y;
+    }
+    return zy_solve8(A2, hv);
+}
+
 static int do_rectify(const char *photo_path, const char *out_png, const char *sidecar_path) {
     uint16_t *px = NULL; int pw = 0, ph = 0, pnch = 0, pdepth = 8;
     if (zephyr_png_read_gen(photo_path, &px, &pw, &ph, &pnch, &pdepth)) {
@@ -2230,6 +2336,121 @@ hull_done:;
                         bc, fp[bc][0], fp[bc][1], cls[bk].x, cls[bk].y, base_sc, best_sc2, base_m, best_m);
                 fp[bc][0] = cls[bk].x; fp[bc][1] = cls[bk].y;
             } else break;
+        }
+    }
+    {   /* impostor audit (row117, handoff queue #2): settled corners are
+           scored with the perspective-aware Jacobian template. Intact
+           corners score ~1.0 (skew incl.); an impostor pick (content
+           cluster winning a shaded/destroyed quadrant, hardsim +
+           scen_gradient XFAILs) scores ~0 AND drags the whole quad's
+           Jacobian with it, so it cannot be scored-and-fixed in place.
+           Two-phase recovery, gated on any settled corner < 0.6:
+           Phase A: global affine LSQ over the 4 settled picks (robust
+           average; one bad pick barely skews it), single Jacobian,
+           +-500px grid peak per corner, accept >=0.45 (3 iters).
+           Phase B: per-corner homography Jacobian (recomputed per
+           corner, sequential), accept >=0.6 and move <400px (3 iters).
+           Adopt only if every corner ends >=0.6 and total corr strictly
+           improves -- else keep the settled quad untouched (negative
+           control: correct sims never trigger; measured no-op). */
+        double hvA[8]; int audit_on = 0;
+        if (zy_h_solve(pc, fp, hvA) == 0) {
+            double sc0[4];
+            for (int q6 = 0; q6 < 4; ++q6) {
+                double J[2][2]; zy_h_jac(hvA, pc[q6][0], pc[q6][1], J);
+                sc0[q6] = zy_tmpl_corr(lum, pw, ph, fp[q6][0], fp[q6][1], J, (double)u);
+            }
+            if (sc0[0] < 0.6 || sc0[1] < 0.6 || sc0[2] < 0.6 || sc0[3] < 0.6) audit_on = 1;
+            if (audit_on) fprintf(stderr, "rectify: impostor audit triggered (settled corr %.2f %.2f %.2f %.2f)\n",
+                                  sc0[0], sc0[1], sc0[2], sc0[3]);
+        }
+        if (audit_on && !getenv("ZY_RECTIFY_NOAUDIT")) {
+            double cur[4][2]; memcpy(cur, fp, sizeof cur);
+            double uu = (double)u;
+            for (int it = 0; it < 3; ++it) { /* Phase A: affine LSQ J, SEQUENTIAL per-corner adoption (batch adoption tested chaotic: one bad acceptance poisons the batch affine for the rest; sequential refit converges in 2 iters, measured proto8) */
+                double pcA[4] = {0,0,0,0};
+                for (int q6 = 0; q6 < 4; ++q6) {
+                    /* affine LSQ over CURRENT cur (refit per corner) */
+                    double Sxx=0,Sxy=0,Sx=0,Syy=0,Sy=0,Sn=0, Tx=0,Ty=0, Txx=0,Txy=0, Txy2=0,Tyy=0;
+                    for (int q7 = 0; q7 < 4; ++q7) {
+                        double pxp = pc[q7][0], pyp = pc[q7][1], PX = cur[q7][0], PY = cur[q7][1];
+                        Sxx += pxp*pxp; Sxy += pxp*pyp; Sx += pxp; Syy += pyp*pyp; Sy += pyp; Sn += 1;
+                        Tx += pxp*PX; Txx += pyp*PX; Ty += pxp*PY; Tyy += pyp*PY; Txy += PX; Txy2 += PY;
+                    }
+                    double Mm[3][4] = {{Sxx,Sxy,Sx,Tx},{Sxy,Syy,Sy,Txx},{Sx,Sy,Sn,Txy}};
+                    double Mm2[3][4] = {{Sxx,Sxy,Sx,Ty},{Sxy,Syy,Sy,Tyy},{Sx,Sy,Sn,Txy2}};
+                    for (int c2 = 0; c2 < 3; ++c2) { int piv = c2; double bst = fabs(Mm[c2][c2]);
+                        for (int r2 = c2+1; r2 < 3; ++r2) if (fabs(Mm[r2][c2]) > bst) { bst = fabs(Mm[r2][c2]); piv = r2; }
+                        if (piv != c2) { for (int k2 = 0; k2 < 4; ++k2) { double t2 = Mm[c2][k2]; Mm[c2][k2] = Mm[piv][k2]; Mm[piv][k2] = t2;
+                            double t3 = Mm2[c2][k2]; Mm2[c2][k2] = Mm2[piv][k2]; Mm2[piv][k2] = t3; } }
+                        for (int r2 = 0; r2 < 3; ++r2) { if (r2 == c2) continue; double f2 = Mm[r2][c2] / Mm[c2][c2];
+                            for (int k2 = c2; k2 < 4; ++k2) { Mm[r2][k2] -= f2 * Mm[c2][k2]; Mm2[r2][k2] -= f2 * Mm2[c2][k2]; } }
+                    }
+                    double J[2][2]; J[0][0] = Mm[0][3] / Mm[0][0]; J[0][1] = Mm[1][3] / Mm[1][1];
+                    J[1][0] = Mm2[0][3] / Mm2[0][0]; J[1][1] = Mm2[1][3] / Mm2[1][1];
+                    /* multi-site Phase A (row117): try top-6 distinct peaks,
+                       fine-refine each, adopt the site maximising homography-J
+                       total corr (must not decrease, peak corr>=0.45). */
+                    double svals[6], sxs[6], sys_[6];
+                    int ns = zy_tmpl_sites(lum, pw, ph, cur[q6][0], cur[q6][1], J, uu, 500, 10, 6, svals, sxs, sys_);
+                    double hvC[8]; double totC = 0;
+                    if (!zy_h_solve(pc, cur, hvC)) for (int q8 = 0; q8 < 4; ++q8) {
+                        double J8[2][2]; zy_h_jac(hvC, pc[q8][0], pc[q8][1], J8);
+                        totC += fmax(zy_tmpl_corr(lum, pw, ph, cur[q8][0], cur[q8][1], J8, uu), 0);
+                    }
+                    double bestT = -1, bestV = -9, bestX = cur[q6][0], bestY = cur[q6][1];
+                    for (int si2 = 0; si2 < ns; ++si2) {
+                        double fx2 = sxs[si2], fy2 = sys_[si2], fv2 = svals[si2];
+                        for (double oy2 = -12; oy2 <= 12; oy2 += 2)
+                            for (double ox2 = -12; ox2 <= 12; ox2 += 2) {
+                                double cr2 = zy_tmpl_corr(lum, pw, ph, sxs[si2] + ox2, sys_[si2] + oy2, J, uu);
+                                if (cr2 > fv2) { fv2 = cr2; fx2 = sxs[si2] + ox2; fy2 = sys_[si2] + oy2; }
+                            }
+                        if (fv2 < 0.45) continue;
+                        double svx = cur[q6][0], svy = cur[q6][1];
+                        cur[q6][0] = fx2; cur[q6][1] = fy2;
+                        double hvT[8]; double totT = 0;
+                        if (!zy_h_solve(pc, cur, hvT)) for (int q8 = 0; q8 < 4; ++q8) {
+                            double J8[2][2]; zy_h_jac(hvT, pc[q8][0], pc[q8][1], J8);
+                            totT += fmax(zy_tmpl_corr(lum, pw, ph, cur[q8][0], cur[q8][1], J8, uu), 0);
+                        }
+                        cur[q6][0] = svx; cur[q6][1] = svy;
+                        if (totT > bestT) { bestT = totT; bestV = fv2; bestX = fx2; bestY = fy2; }
+                    }
+                    pcA[q6] = bestV > -9 ? bestV : (ns ? svals[0] : -9); (void)pcA;
+                    if (bestT >= totC && bestV >= 0.45) { cur[q6][0] = bestX; cur[q6][1] = bestY; }
+                }
+            }
+            for (int it = 0; it < 3; ++it) { /* Phase B: homography J */
+                for (int q6 = 0; q6 < 4; ++q6) {
+                    double hvB[8]; if (zy_h_solve(pc, cur, hvB)) break;
+                    double J[2][2]; zy_h_jac(hvB, pc[q6][0], pc[q6][1], J);
+                    double ox, oy;
+                    double cr = zy_tmpl_peak(lum, pw, ph, cur[q6][0], cur[q6][1], J, uu, 260, 10, &ox, &oy);
+                    double mv = hypot(ox - cur[q6][0], oy - cur[q6][1]);
+                    if (cr >= 0.6 && mv < 400) { cur[q6][0] = ox; cur[q6][1] = oy; }
+                }
+            }
+            double hvN[8]; double scN[4]; double totN = 0, tot0v = 0; int allok = 1;
+            if (zy_h_solve(pc, cur, hvN) == 0) {
+                double hvO[8]; zy_h_solve(pc, fp, hvO);
+                for (int q6 = 0; q6 < 4; ++q6) {
+                    double J[2][2]; zy_h_jac(hvN, pc[q6][0], pc[q6][1], J);
+                    scN[q6] = zy_tmpl_corr(lum, pw, ph, cur[q6][0], cur[q6][1], J, uu);
+                    double J0[2][2]; zy_h_jac(hvO, pc[q6][0], pc[q6][1], J0);
+                    tot0v += fmax(zy_tmpl_corr(lum, pw, ph, fp[q6][0], fp[q6][1], J0, uu), 0);
+                    totN += fmax(scN[q6], 0);
+                    if (scN[q6] < 0.6) allok = 0;
+                }
+            } else allok = 0;
+            if (allok && totN > tot0v) {
+                fprintf(stderr, "rectify: impostor audit recovered quad (corr total %.2f -> %.2f; corners %.2f %.2f %.2f %.2f)\n",
+                        tot0v, totN, scN[0], scN[1], scN[2], scN[3]);
+                memcpy(fp, cur, sizeof fp);
+                for (int q6 = 0; q6 < 4; ++q6) fp_locked[q6] = 0;
+            } else {
+                fprintf(stderr, "rectify: impostor audit abstained (total %.2f, allok %d)\n", totN, allok);
+            }
         }
     }
     /* cross-check refinement (ZXing): vertical scan fixes y, then a
