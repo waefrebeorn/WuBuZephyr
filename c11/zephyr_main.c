@@ -1264,7 +1264,45 @@ static int do_rectify(const char *photo_path, const char *out_png, const char *s
         if (d > bestd[qi]) { bestd[qi] = d; fp[qi][0] = cls[i].x; fp[qi][1] = cls[i].y; }
     }
     for (int q2 = 0; q2 < 4; ++q2) if (bestd[q2] > 0) have++;
-    if (have < 4) {
+    if (have == 3) {
+        /* one finder destroyed (e.g. specular glare washout, measured harshFB):
+           complete by parallelogram (affine approx of the homography); the
+           cross-check refinement below snaps it to the true centre when any
+           pattern survives, and per-tile alignment absorbs residual warp */
+        int miss = -1;
+        for (int q2 = 0; q2 < 4; ++q2) if (bestd[q2] <= 0) miss = q2;
+        int opp = miss ^ 3;
+        int a1 = -1, a2 = -1;
+        for (int q2 = 0; q2 < 4; ++q2) if (q2 != miss && q2 != opp) { if (a1 < 0) a1 = q2; else a2 = q2; }
+        fp[miss][0] = fp[a1][0] + fp[a2][0] - fp[opp][0];
+        fp[miss][1] = fp[a1][1] + fp[a2][1] - fp[opp][1];
+        fprintf(stderr, "rectify: quadrant %d missing, parallelogram completion (%.0f,%.0f)\n", miss, fp[miss][0], fp[miss][1]);
+        /* local re-detection: glare raises black modules toward white, so
+           re-scan a window with a relaxed threshold (grid of zy_scan_center
+           probes, both axes must agree) and snap to any surviving pattern */
+        {
+            double px0 = fp[miss][0], py0 = fp[miss][1];
+            double bx = -1, by = -1, bd = 1e30;
+            int nb2 = 0;
+            for (double gy = py0 - 450; gy <= py0 + 450; gy += 16) {
+                for (double gx = px0 - 450; gx <= px0 + 450; gx += 16) {
+                    double cy2, cx2;
+                    if (gx < 2 || gy < 2 || gx > pw - 3 || gy > ph - 3) continue;
+                    if (!zy_scan_center(lum, pw, ph, 0.80, (int)gx, (int)gy, 1, &cy2)) continue;
+                    if (fabs(cy2 - gy) > 70) continue;
+                    if (!zy_scan_center(lum, pw, ph, 0.80, (int)gx, (int)(cy2 + 0.5), 0, &cx2)) continue;
+                    if (fabs(cx2 - gx) > 70) continue;
+                    double dd = (cx2 - px0) * (cx2 - px0) + (cy2 - py0) * (cy2 - py0);
+                    nb2++;
+                    if (dd < bd) { bd = dd; bx = cx2; by = cy2; }
+                }
+            }
+            if (bx >= 0) {
+                fprintf(stderr, "rectify: re-detected missing finder at (%.0f,%.0f) (%d probes)\n", bx, by, nb2);
+                fp[miss][0] = bx; fp[miss][1] = by;
+            }
+        }
+    } else if (have < 4) {
         fprintf(stderr, "rectify: could not isolate 4 corner finders (%d quadrants, %zu clusters)\n", have, ncl);
         free(cls); free(lum); free(px); return 1;
     }
