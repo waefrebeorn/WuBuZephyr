@@ -1637,7 +1637,7 @@ retry_scan:;
                 /* lower+upper into one array without sifting collinear edge points hard */
                 double allx[128], ally[128]; int na = 0;
                 for (int pass = 0; pass < 2; ++pass) {
-                    int i0 = pass == 0 ? 0 : nh - 2, i1 = pass == 0 ? nh - 1 : -1;
+                    int i0 = pass == 0 ? 0 : nh - 2, i1 = pass == 0 ? nh - 1 : 0;
                     int step = pass == 0 ? 1 : -1;
                     for (int i = i0; step > 0 ? i <= i1 : i >= i1; i += step) {
                         while (nst >= 2) {
@@ -1672,6 +1672,9 @@ retry_scan:;
                         double area = 0;
                         for (int k = 0; k < 4; ++k) area += ox_[k] * oy_[(k+1)%4] - ox_[(k+1)%4] * oy_[k];
                         if (fabs(area) < 0.04 * pw * ph) continue;
+                        int inframe = 1;
+                        for (int k = 0; k < 4; ++k) if (ox_[k] < 0 || ox_[k] >= pw || oy_[k] < 0 || oy_[k] >= ph) inframe = 0;
+                        if (!inframe) continue;
                         for (int rot = 0; rot < 2; ++rot) {
                             /* rot0: ee[0],ee[2] = horizontal pair; rot1: ee[1],ee[3] */
                             double h1 = rot ? ee[1] : ee[0], h2 = rot ? ee[3] : ee[2];
@@ -1770,7 +1773,7 @@ retry_scan:;
                     fp[1][0] = best_q[1][0]; fp[1][1] = best_q[1][1];
                     fp[2][0] = best_q[3][0]; fp[2][1] = best_q[3][1];
                     fp[3][0] = best_q[2][0]; fp[3][1] = best_q[2][1];
-                    fprintf(stderr, "rectify: hull rescue adopted quad (score %.3f) over invalid quadrant picks\n", best_sc);
+                    fprintf(stderr, "rectify: hull rescue adopted quad (score %.3f) pts (%.0f,%.0f) (%.0f,%.0f) (%.0f,%.0f) (%.0f,%.0f) na=%d\n", best_sc, best_q[0][0], best_q[0][1], best_q[1][0], best_q[1][1], best_q[2][0], best_q[2][1], best_q[3][0], best_q[3][1], na);
                     /* skip guard loop: have stays 4, validation will pass downstream (guard re-checks; mark by jumping via flag) */
                     goto hull_done;
                 }
