@@ -71,8 +71,137 @@ static int png_chunk(Grow *g, const char type[4], const unsigned char *data, siz
     return grow_u32be(g, crc);
 }
 
+/* ---- row148: DEFLATE compressor (LZ77 hash chains + fixed Huffman) ---- */
+typedef struct { uint32_t bitbuf; int bitcnt; Grow *g; int err; } BitW;
+static void bw_put(BitW *b, uint32_t val, int nbits) {
+    if (b->err) return;
+    b->bitbuf |= val << b->bitcnt;
+    b->bitcnt += nbits;
+    while (b->bitcnt >= 8) {
+        unsigned char c = (unsigned char)(b->bitbuf & 0xFF);
+        if (grow_put(b->g, &c, 1)) { b->err = 1; return; }
+        b->bitbuf >>= 8; b->bitcnt -= 8;
+    }
+}
+static void bw_flush(BitW *b) {
+    if (b->bitcnt > 0 && !b->err) {
+        unsigned char c = (unsigned char)(b->bitbuf & 0xFF);
+        if (grow_put(b->g, &c, 1)) b->err = 1;
+        b->bitbuf = 0; b->bitcnt = 0;
+    }
+}
+static uint32_t revbits(uint32_t v, int n) {
+    uint32_t r = 0;
+    for (int i = 0; i < n; ++i) { r = (r << 1) | (v & 1); v >>= 1; }
+    return r;
+}
+/* fixed Huffman codes: literals 0-143:8, 144-255:9, 256-279:7, 280-287:8; dist: 5 bits all */
+static void bw_lit(BitW *b, int sym) {
+    int code, len;
+    if (sym < 144) { code = 0x30 + sym; len = 8; }
+    else if (sym < 256) { code = 0x190 + (sym - 144); len = 9; }
+    else if (sym < 280) { code = sym - 256; len = 7; }
+    else { code = 0xC0 + (sym - 280); len = 8; }
+    bw_put(b, revbits((uint32_t)code, len), len);
+}
+static const int zy_len_base[29] = {3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258};
+static const int zy_len_extra[29] = {0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0};
+static const int zy_dist_base[30] = {1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577};
+static const int zy_dist_extra[30] = {0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13};
+#define ZY_HASH_BITS 15
+#define ZY_HASH_SIZE (1 << ZY_HASH_BITS)
+static uint32_t zy_hash3(const unsigned char *p) {
+    uint32_t v = ((uint32_t)p[0] << 10) ^ ((uint32_t)p[1] << 5) ^ (uint32_t)p[2];
+    return ((v * 2654435761u) >> (32 - ZY_HASH_BITS)) & (ZY_HASH_SIZE - 1);
+}
+/* appends a single final fixed-Huffman DEFLATE block to z (which already
+ * holds the zlib header). Stored-block fallback if compressed is bigger.
+ * Returns 0 ok, -1 fail. `z` here is the Grow holding zlib header+IDAT. */
+static int zy_deflate_fixed(const unsigned char *in, size_t n, Grow *z) {
+    /* try compressed path into temp Grow */
+    Grow tmp; memset(&tmp, 0, sizeof tmp);
+    BitW bw; bw.bitbuf = 0; bw.bitcnt = 0; bw.g = &tmp; bw.err = 0;
+    bw_put(&bw, 1, 1); bw_put(&bw, 1, 2); /* BFINAL=1, BTYPE=01 fixed */
+    int *head = malloc(sizeof(int) * ZY_HASH_SIZE);
+    int *prev = malloc(sizeof(int) * (n ? n : 1));
+    if (!head || !prev) { free(head); free(prev); free(tmp.buf); return -1; }
+    for (int i = 0; i < ZY_HASH_SIZE; ++i) head[i] = -1;
+    size_t i = 0;
+    while (i < n) {
+        int bestlen = 0, bestdist = 0;
+        if (i + 2 < n) {
+            uint32_t h = zy_hash3(in + i);
+            int cand = head[h];
+            int tries = 0;
+            while (cand >= 0 && (size_t)(i - (size_t)cand) <= 32768 && tries < 32) {
+                size_t maxl = n - i; if (maxl > 258) maxl = 258;
+                size_t l = 0;
+                while (l < maxl && in[(size_t)cand + l] == in[i + l]) l++;
+                if ((int)l > bestlen) { bestlen = (int)l; bestdist = (int)(i - (size_t)cand); if (l >= 258) break; }
+                cand = prev[cand]; tries++;
+            }
+        }
+        if (bestlen >= 3) {
+            int li = 0;
+            while (li < 28 && !(bestlen >= zy_len_base[li] && bestlen < zy_len_base[li + 1])) li++;
+            if (bestlen == 258) li = 28;
+            bw_lit(&bw, 257 + li);
+            if (zy_len_extra[li]) bw_put(&bw, (uint32_t)(bestlen - zy_len_base[li]), zy_len_extra[li]);
+            int di = 0;
+            while (di < 29 && !(bestdist >= zy_dist_base[di] && bestdist < zy_dist_base[di + 1])) di++;
+            bw_put(&bw, revbits((uint32_t)di, 5), 5);
+            if (zy_dist_extra[di]) bw_put(&bw, (uint32_t)(bestdist - zy_dist_base[di]), zy_dist_extra[di]);
+            for (int k = 0; k < bestlen; ++k) {
+                if (i + 2 < n) { uint32_t h = zy_hash3(in + i); prev[i] = head[h]; head[h] = (int)i; }
+                else prev[i] = -1;
+                i++;
+            }
+        } else {
+            bw_lit(&bw, in[i]);
+            if (i + 2 < n) { uint32_t h = zy_hash3(in + i); prev[i] = head[h]; head[h] = (int)i; }
+            else prev[i] = -1;
+            i++;
+        }
+        if (bw.err) { free(head); free(prev); free(tmp.buf); return -1; }
+    }
+    bw_lit(&bw, 256);
+    bw_flush(&bw);
+    free(head); free(prev);
+    if (bw.err) { free(tmp.buf); return -1; }
+    /* stored size would be n + 5*ceil(n/65535) + zlib-hdr already present;
+       compressed wins if tmp.len <= that */
+    size_t stored_est = n + 5 * ((n + 65534) / 65535) + 2;
+    if (tmp.len + 2 <= stored_est) {
+        int rc = grow_put(z, tmp.buf, tmp.len);
+        free(tmp.buf);
+        return rc ? -1 : 0;
+    }
+    free(tmp.buf);
+    /* stored fallback */
+    size_t pos = 0;
+    while (pos < n) {
+        size_t chunk = n - pos; if (chunk > 65535) chunk = 65535;
+        int last = (pos + chunk == n);
+        unsigned char hdr[5];
+        hdr[0] = last ? 1 : 0;
+        hdr[1] = (unsigned char)(chunk & 0xFF);
+        hdr[2] = (unsigned char)((chunk >> 8) & 0xFF);
+        hdr[3] = (unsigned char)(~chunk & 0xFF);
+        hdr[4] = (unsigned char)((~chunk >> 8) & 0xFF);
+        if (grow_put(z, hdr, 5) || grow_put(z, in + pos, chunk)) return -1;
+        pos += chunk;
+    }
+    if (n == 0) {
+        unsigned char hdr[5] = {1, 0, 0, 0xFF, 0xFF};
+        if (grow_put(z, hdr, 5)) return -1;
+    }
+    return 0;
+}
+
 /* Generalized writer: samples are uint16 values quantized at `depth`
- * (8 or 16), nch in {1,3,4} (gray/RGB/RGBA). Stored DEFLATE blocks. */
+ * (8 or 16), nch in {1,3,4} (gray/RGB/RGBA). Row148: DEFLATE via LZ77
+ * hash chains + fixed Huffman (stored fallback when not smaller).
+ * Per-row filter choice by MSAD heuristic (libpng-style). */
 int zephyr_png_write_gen(const char *path, const uint16_t *px, int w, int h, int nch, int depth)
 {
     Grow g; memset(&g, 0, sizeof g);
@@ -96,50 +225,66 @@ int zephyr_png_write_gen(const char *path, const uint16_t *px, int w, int h, int
         Grow z; memset(&z, 0, sizeof z);
         unsigned char zh[2] = {0x78, 0x01};
         if (grow_put(&z, zh, 2)) { free(z.buf); goto fail; }
+        /* build full filtered scanline stream first (Adler32 over it) */
+        Grow rawg; memset(&rawg, 0, sizeof rawg);
         unsigned char *scan = (unsigned char *)malloc(rowlen);
-        unsigned char *blk = (unsigned char *)malloc(65535 + rowlen + 8);
-        if (!scan || !blk) { free(scan); free(blk); free(z.buf); goto fail; }
-        size_t blklen = 0;
+        unsigned char *prevrow = (unsigned char *)calloc(rowbytes + 1, 1);
+        unsigned char *currow = (unsigned char *)malloc(rowbytes + 1);
+        if (!scan || !currow || !prevrow) { free(scan); free(currow); free(prevrow); free(z.buf); goto fail; }
         uint32_t ad_a = 1, ad_b = 0;
         int fail = 0;
+        size_t bpp = (size_t)nch * (size_t)sbytes;
         for (int yy = 0; yy < h && !fail; ++yy) {
-            scan[0] = 0;
             const uint16_t *src = px + (size_t)yy * (size_t)w * (size_t)nch;
             if (sbytes == 2) {
                 for (size_t i = 0; i < (size_t)w * (size_t)nch; ++i) {
-                    scan[1 + 2 * i] = (unsigned char)(src[i] >> 8);
-                    scan[1 + 2 * i + 1] = (unsigned char)(src[i] & 0xFF);
+                    currow[1 + 2 * i] = (unsigned char)(src[i] >> 8);
+                    currow[1 + 2 * i + 1] = (unsigned char)(src[i] & 0xFF);
                 }
             } else {
                 for (size_t i = 0; i < (size_t)w * (size_t)nch; ++i)
-                    scan[1 + i] = (unsigned char)(src[i] & 0xFF);
+                    currow[1 + i] = (unsigned char)(src[i] & 0xFF);
             }
+            /* MSAD filter choice among {None, Sub, Up, Paeth} */
+            int bestf = 0; long bestscore = -1;
+            static unsigned char fbuf[4][8192 * 4];
+            /* fallthrough-safe: use heap if row too wide for fbuf */
+            unsigned char *fb[4]; int fbheap = 0;
+            if (rowbytes <= sizeof(fbuf[0])) { for (int f = 0; f < 4; ++f) fb[f] = fbuf[f]; }
+            else { fbheap = 1; for (int f = 0; f < 4; ++f) { fb[f] = malloc(rowbytes); if (!fb[f]) { fail = 1; break; } } if (fail) { for (int f = 0; f < 4; ++f) free(fb[f]); break; } }
+            for (int f = 0; f < 4; ++f) {
+                long score = 0;
+                for (size_t i = 0; i < rowbytes; ++i) {
+                    int a = i >= bpp ? currow[1 + i - bpp] : 0;
+                    int b = yy > 0 ? prevrow[1 + i] : 0;
+                    int c = (i >= bpp && yy > 0) ? prevrow[1 + i - bpp] : 0;
+                    int v = currow[1 + i], pred;
+                    switch (f) {
+                        case 0: pred = 0; break;
+                        case 1: pred = a; break;
+                        case 2: pred = b; break;
+                        default: { int pp = a + b - c, pa = abs(pp - a), pb = abs(pp - b), pc2 = abs(pp - c); pred = (pa <= pb && pa <= pc2) ? a : (pb <= pc2 ? b : c); }
+                    }
+                    int fv = (v - pred) & 0xFF;
+                    fb[f][i] = (unsigned char)fv;
+                    score += fv < 128 ? fv : 256 - fv;
+                }
+                if (bestscore < 0 || score < bestscore) { bestscore = score; bestf = f; }
+            }
+            scan[0] = (unsigned char)(bestf == 3 ? 4 : bestf);
+            memcpy(scan + 1, fb[bestf], rowbytes);
+            if (fbheap) for (int f = 0; f < 4; ++f) free(fb[f]);
             for (size_t i = 0; i < rowlen; ++i) {
                 ad_a = (ad_a + scan[i]) % 65521u; ad_b = (ad_b + ad_a) % 65521u;
-                blk[blklen++] = scan[i];
-                if (blklen == 65535) {
-                    unsigned char hdr[5];
-                    hdr[0] = 0;
-                    hdr[1] = (unsigned char)(blklen & 0xFF);
-                    hdr[2] = (unsigned char)((blklen >> 8) & 0xFF);
-                    hdr[3] = (unsigned char)(~blklen & 0xFF);
-                    hdr[4] = (unsigned char)((~blklen >> 8) & 0xFF);
-                    if (grow_put(&z, hdr, 5) || grow_put(&z, blk, blklen)) { fail = 1; break; }
-                    blklen = 0;
-                }
             }
+            if (grow_put(&rawg, scan, rowlen)) fail = 1;
+            memcpy(prevrow, currow, rowbytes + 1);
         }
-        if (!fail) {
-            unsigned char hdr[5];
-            hdr[0] = 1;
-            hdr[1] = (unsigned char)(blklen & 0xFF);
-            hdr[2] = (unsigned char)((blklen >> 8) & 0xFF);
-            hdr[3] = (unsigned char)(~blklen & 0xFF);
-            hdr[4] = (unsigned char)((~blklen >> 8) & 0xFF);
-            if (grow_put(&z, hdr, 5) || grow_put(&z, blk, blklen)) fail = 1;
-        }
-        free(scan); free(blk);
-        if (fail) { free(z.buf); goto fail; }
+        free(scan); free(currow); free(prevrow);
+        if (fail) { free(rawg.buf); free(z.buf); goto fail; }
+        /* DEFLATE(x) LZ77 fixed-Huffman; fall back to stored if bigger */
+        if (zy_deflate_fixed(rawg.buf, rawg.len, &z)) { free(rawg.buf); free(z.buf); goto fail; }
+        free(rawg.buf);
         {
             unsigned char ab[4] = {(unsigned char)(ad_b >> 8), (unsigned char)ad_b,
                                    (unsigned char)(ad_a >> 8), (unsigned char)ad_a};

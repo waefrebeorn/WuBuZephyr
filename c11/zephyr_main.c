@@ -2516,7 +2516,7 @@ static int do_rectify(const char *photo_path, const char *out_png, const char *s
     int scan_attempt = 0;
     float thr_primary = thr;
     /* row129 deblur search state (failure-path only) */
-    int deblur_try = 0, deblur_nbest = 0, median_tried = 0, radial_try = 0, radial_active = 0, lnorm_tried = 0;
+    int deblur_try = 0, deblur_nbest = 0, median_tried = 0, radial_try = 0, radial_active = 0, lnorm_tried = 0, scan_vert = 0;
     int deblur_L[8], deblur_A[8];
     float *lum_orig = NULL;
     float *lum_ln = NULL; /* row143: post-localnorm lum snapshot (deblur source when set) */
@@ -2545,14 +2545,23 @@ static int do_rectify(const char *photo_path, const char *out_png, const char *s
     }
 retry_scan:;
     ZyCand *cands = NULL; size_t nc = 0, ccap = 0;
-    int *runs = malloc(sizeof(int) * (pw + 2));
-    for (int y = 0; y < ph; y += 2) {
-        const float *row = lum + (size_t)y * pw;
+    int *runs = malloc(sizeof(int) * (size_t)((pw > ph ? pw : ph) + 2));
+    /* row147: scan_vert scans columns (runs along y) -- whole-photo
+       rotations smear row profiles but column profiles stay clean near
+       90deg multiples; failure-path retry only. */
+    {
+    int scanN = scan_vert ? ph : pw;
+    int scanL = scan_vert ? pw : ph;
+    float *linebuf = malloc(sizeof(float) * (size_t)scanN);
+    for (int li = 0; li < scanL; li += 2) {
+        const float *row;
+        if (!scan_vert) row = lum + (size_t)li * pw;
+        else { for (int t = 0; t < scanN; ++t) linebuf[t] = lum[(size_t)t * pw + li]; row = linebuf; }
         int ns = 0;
         runs[ns++] = 0;
-        for (int x = 1; x < pw; ++x)
+        for (int x = 1; x < scanN; ++x)
             if ((row[x] < thr) != (row[x-1] < thr)) runs[ns++] = x;
-        runs[ns++] = pw;
+        runs[ns++] = scanN;
         int first_dark = (row[0] < thr) ? 1 : 0;
         for (int i = 0; i + 4 < ns; ++i) {
             int is_dark = (i % 2 == 0) ? first_dark : !first_dark;
@@ -2565,12 +2574,15 @@ retry_scan:;
             if (fabs(l1-exp) < exp*0.6 && fabs(l2-exp) < exp*0.6 && fabs(l3-3*exp) < exp*1.2 &&
                 fabs(l4-exp) < exp*0.6 && fabs(l5-exp) < exp*0.6) {
                 if (nc == ccap) { ccap = ccap ? ccap * 2 : 1024; cands = realloc(cands, ccap * sizeof *cands); }
-                cands[nc].x = (float)(runs[i] + l1 + l2 + l3 * 0.5);
-                cands[nc].y = (float)y;
+                double along = runs[i] + l1 + l2 + l3 * 0.5;
+                if (!scan_vert) { cands[nc].x = (float)along; cands[nc].y = (float)li; }
+                else { cands[nc].x = (float)li; cands[nc].y = (float)along; }
                 cands[nc].exp = (float)exp;
                 nc++;
             }
         }
+    }
+    free(linebuf);
     }
     free(runs);
     fprintf(stderr, "rectify: %zu finder-profile candidates (thr %.3f)\n", nc, thr);
@@ -3069,6 +3081,13 @@ hull_done:;
            failed outright). Stage 1 ranks (L,ang) cells by strong-cluster
            count; stage 2 retries the full pipeline per candidate. */
         if (!getenv("ZY_RECTIFY_NODEBLUR") && deblur_try == 0 && !lum_orig) {
+            if (!getenv("ZY_RECTIFY_NOVERTSCAN") && !scan_vert) {
+                /* row147: vertical-scan retry (rotated photos) */
+                fprintf(stderr, "rectify: isolation failed; vertical-scan retry\n");
+                scan_vert = 1; scan_attempt = 0; thr = thr_primary;
+                free(cls); cls = NULL;
+                goto retry_scan;
+            }
             if (!getenv("ZY_RECTIFY_NOLNORM") && !lnorm_tried && !lum_orig) {
                 /* row143: lighting-gradient-class isolation failure --
                    local-norm retry before the deblur search. */
@@ -3408,6 +3427,14 @@ hull_done:;
                    audit abstained with a poor total -> deblur search and
                    retry the whole pipeline on the deblurred image. */
                 if (!getenv("ZY_RECTIFY_NOMEDIAN") && !median_tried && !lum_orig) {
+                if (!getenv("ZY_RECTIFY_NOVERTSCAN") && !scan_vert) {
+                    /* row147: vertical-scan retry (rotated photos settle
+                       garbage hull quads that abstain here) */
+                    fprintf(stderr, "rectify: audit abstained; vertical-scan retry\n");
+                    scan_vert = 1; scan_attempt = 0; thr = thr_primary;
+                    free(cls); cls = NULL;
+                    goto retry_scan;
+                }
                     /* row138: salt-and-pepper may be the cause -- cheap median retry first */
                     lum_orig = malloc(sizeof(float) * (size_t)pw * ph);
                     if (lum_orig) {

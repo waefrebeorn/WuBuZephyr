@@ -1594,6 +1594,7 @@ static int decode_core(const ZephyrParams *p_in, const uint16_t *rgb, float *sam
     int hdr_ok = header_read(rgb, p.res, nch, maxv, &p);
     (void)hdr_ok;
     if (p_in->gl_iters > 0) p.gl_iters = p_in->gl_iters; /* caller GL count wins over encode-time stored value */
+    if (p.gl_iters == 0 && !p.legacy && !getenv("ZY_NO_GL")) p.gl_iters = 8; /* row148: GL8 default for v2 decode (logspec halved @512 measured) */
     const BandDef *bands = p.legacy ? bands_legacy : bands_v2;
     int nb = p.legacy ? 5 : 9;
     int bins = p.n_fft / 2 + 1;
