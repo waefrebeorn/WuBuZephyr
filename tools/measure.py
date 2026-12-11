@@ -53,7 +53,9 @@ def main():
         n = min(len(a), len(e))
         a, e = a[:n], e[:n]
         flag = "" if esr == sr else "  SR MISMATCH ref=%d est=%d" % (sr, esr)
-        print("%s logspec %.3f rms %.3f len %d%s" % (ep, logspec(a, e), e.std(), n, flag))
+        err = a - e
+        snr = 20 * np.log10(max(a.std(), 1e-12) / max(err.std(), 1e-12))
+        print("%s logspec %.3f rms %.3f len %d SNR %.2fdB%s" % (ep, logspec(a, e), e.std(), n, snr, flag))
     return 0
 
 
