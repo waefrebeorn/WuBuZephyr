@@ -1130,6 +1130,30 @@ static int do_gaad_shapes_encode(const char *in_wav, const char *out_png, Zephyr
                     for (int cc = 0; cc < nch_out; ++cc) px[cc] = v;
                 }
         }
+        /* mid-edge redundant finders (top/bottom/left/right middle of the
+           margin band): extra homography anchors — rectify LSQ-refits over
+           corners+mids, so a destroyed corner no longer leaves the warp
+           hanging on a parallelogram guess (catalog row95) */
+        {
+            int mfx[4] = {poster / 2 - 3 * u - u / 2, poster / 2 - 3 * u - u / 2, q, poster - q - 7 * u};
+            int mfy[4] = {q, poster_h - q - 7 * u, poster_h / 2 - 3 * u - u / 2, poster_h / 2 - 3 * u - u / 2};
+            if (poster / 2 - 3 * u - u / 2 > q + 7 * u && poster / 2 - 3 * u - u / 2 + 7 * u < poster - q - 7 * u) {
+                for (int f = 0; f < 4; ++f)
+                    for (int my = 0; my < 7; ++my)
+                        for (int mx = 0; mx < 7; ++mx) {
+                            int blk = (mx == 0 || mx == 6 || my == 0 || my == 6) ||
+                                      (mx >= 2 && mx <= 4 && my >= 2 && my <= 4);
+                            uint16_t v = blk ? 0 : wv;
+                            for (int yy = mfy[f] + my * u; yy < mfy[f] + (my + 1) * u; ++yy)
+                                for (int xx = mfx[f] + mx * u; xx < mfx[f] + (mx + 1) * u; ++xx) {
+                                    if (xx < 0 || yy < 0 || xx >= poster || yy >= poster_h) continue;
+                                    uint16_t *px = canvas + ((size_t)yy * poster + xx) * (size_t)nch_out;
+                                    for (int cc = 0; cc < nch_out; ++cc) px[cc] = v;
+                                }
+                        }
+                printf("gaad-shapes print margin: +4 mid-edge finders\n");
+            }
+        }
         printf("gaad-shapes print margin %d: QR finders (u=%d q=%d) + ticks + step bars\n", M, u, q);
     }
     int rc = zephyr_png_write_gen(out_png, canvas, poster, poster_h, nch_out, p->depth == 16 ? 16 : 8);
@@ -1388,6 +1412,75 @@ static int do_rectify(const char *photo_path, const char *out_png, const char *s
         if (d > bestd[qi]) { bestd[qi] = d; fp[qi][0] = cls[i].x; fp[qi][1] = cls[i].y; }
     }
     for (int q2 = 0; q2 < 4; ++q2) if (bestd[q2] > 0) have++;
+    /* impostor guard (row95): a mid-edge finder can win a quadrant when the
+       true corner is destroyed (measured: LM cluster picked as TL, warp
+       silently wrong). Validate quad geometry vs the poster finder quad
+       (opposite-edge ratios are perspective-robust); on failure evict the
+       worst corner's cluster and repick — or leave the quadrant empty so the
+       completion paths below (parallelogram/re-detect/2-corner) handle it. */
+    {
+        int excl[8]; int nexcl = 0;
+        const int ea[4] = {0, 1, 2, 0}, eb[4] = {1, 3, 3, 2}; /* top,right,bottom,left; fp order TL,TR,BL,BR */
+        for (int viter = 0; viter < 2 && have == 4; ++viter) {
+            double pe[4], fe[4], sc[4];
+            for (int e = 0; e < 4; ++e) {
+                pe[e] = hypot(pc[eb[e]][0] - pc[ea[e]][0], pc[eb[e]][1] - pc[ea[e]][1]);
+                fe[e] = hypot(fp[eb[e]][0] - fp[ea[e]][0], fp[eb[e]][1] - fp[ea[e]][1]);
+                sc[e] = fe[e] / pe[e];
+            }
+            double opp1 = (fe[0] / fe[2]) / (pe[0] / pe[2]);
+            double opp2 = (fe[3] / fe[1]) / (pe[3] / pe[1]);
+            double asp = (fe[0] / fe[3]) / (pe[0] / pe[3]);
+            if (opp1 > 0.55 && opp1 < 1.8 && opp2 > 0.55 && opp2 < 1.8 && asp > 0.4 && asp < 2.5) break;
+            /* evict the corner whose parallelogram-completed quad scores
+               best (edge-deviation ties between neighbours of a bad edge);
+               NO repick: quadrant goes empty -> completion machinery below
+               (parallelogram + re-detect + mid-anchor LSQ) handles it */
+            /* score each eviction hypothesis by mid-finder agreement:
+               complete the quad, build its homography, predict the 4
+               mid-edge poster points, sum distances to nearest clusters.
+               (Parallelogram-completion geometry alone TIES — every
+               completion is a perfect parallelogram; the mids break the tie.) */
+            int worst = 0; double wscore = 1e30;
+            double mids_p0[4][2] = {{CW / 2.0, pc[0][1]}, {CW / 2.0, pc[2][1]}, {pc[0][0], CH / 2.0}, {pc[1][0], CH / 2.0}};
+            for (int c2 = 0; c2 < 4; ++c2) {
+                double qx[4], qy[4];
+                for (int k = 0; k < 4; ++k) { qx[k] = fp[k][0]; qy[k] = fp[k][1]; }
+                int op = c2 ^ 3, aa = -1, ab = -1;
+                for (int k = 0; k < 4; ++k) if (k != c2 && k != op) { if (aa < 0) aa = k; else ab = k; }
+                qx[c2] = qx[aa] + qx[ab] - qx[op]; qy[c2] = qy[aa] + qy[ab] - qy[op];
+                double Ah[8][9]; double hv2[8];
+                for (int pi = 0; pi < 4; ++pi) {
+                    double x2 = pc[pi][0], y2 = pc[pi][1], X2 = qx[pi], Y2 = qy[pi];
+                    double *r0 = Ah[2*pi], *r1 = Ah[2*pi+1];
+                    r0[0]=x2; r0[1]=y2; r0[2]=1; r0[3]=0; r0[4]=0; r0[5]=0; r0[6]=-X2*x2; r0[7]=-X2*y2; r0[8]=X2;
+                    r1[0]=0; r1[1]=0; r1[2]=0; r1[3]=x2; r1[4]=y2; r1[5]=1; r1[6]=-Y2*x2; r1[7]=-Y2*y2; r1[8]=Y2;
+                }
+                if (zy_solve8(Ah, hv2)) continue;
+                double score = 0;
+                for (int mi = 0; mi < 4; ++mi) {
+                    double den = hv2[6] * mids_p0[mi][0] + hv2[7] * mids_p0[mi][1] + 1.0;
+                    if (fabs(den) < 1e-9) { score += 1e6; continue; }
+                    double pxp = (hv2[0] * mids_p0[mi][0] + hv2[1] * mids_p0[mi][1] + hv2[2]) / den;
+                    double pyp = (hv2[3] * mids_p0[mi][0] + hv2[4] * mids_p0[mi][1] + hv2[5]) / den;
+                    double bd = 1e18;
+                    for (size_t ci = 0; ci < ncl; ++ci) {
+                        if (cls[ci].n < 3) continue;
+                        double dd = (cls[ci].x - pxp) * (cls[ci].x - pxp) + (cls[ci].y - pyp) * (cls[ci].y - pyp);
+                        if (dd < bd) bd = dd;
+                    }
+                    score += sqrt(bd);
+                }
+                if (score < wscore) { wscore = score; worst = c2; }
+            }
+            fprintf(stderr, "rectify: impostor eviction scored by mid-finder agreement (best quadrant %d, score %.0fpx)\n", worst, wscore);
+            fprintf(stderr, "rectify: quad validation failed (opp %.2f/%.2f asp %.2f); evicting quadrant %d pick (%.0f,%.0f) -> completion\n",
+                    opp1, opp2, asp, worst, fp[worst][0], fp[worst][1]);
+            (void)excl; (void)nexcl;
+            bestd[worst] = -1; fp[worst][0] = fp[worst][1] = 0;
+            have = 0; for (int q2 = 0; q2 < 4; ++q2) if (bestd[q2] > 0) have++;
+        }
+    }
     int miss_list[2]; int nmiss = 0;
     if (have == 3) {
         /* one finder destroyed (e.g. specular glare washout, measured harshFB):
@@ -1520,7 +1613,6 @@ static int do_rectify(const char *photo_path, const char *out_png, const char *s
     }
     fprintf(stderr, "rectify: finders TL(%.0f,%.0f) TR(%.0f,%.0f) BL(%.0f,%.0f) BR(%.0f,%.0f)\n",
             fp[0][0], fp[0][1], fp[1][0], fp[1][1], fp[2][0], fp[2][1], fp[3][0], fp[3][1]);
-    free(cls);
     double A[8][9]; double hv[8];
     for (int i = 0; i < 4; ++i) {
         double x = pc[i][0], y = pc[i][1], X = fp[i][0], Y = fp[i][1];
@@ -1528,7 +1620,58 @@ static int do_rectify(const char *photo_path, const char *out_png, const char *s
         r0[0]=x; r0[1]=y; r0[2]=1; r0[3]=0; r0[4]=0; r0[5]=0; r0[6]=-X*x; r0[7]=-X*y; r0[8]=X;
         r1[0]=0; r1[1]=0; r1[2]=0; r1[3]=x; r1[4]=y; r1[5]=1; r1[6]=-Y*x; r1[7]=-Y*y; r1[8]=Y;
     }
-    if (zy_solve8(A, hv)) { fprintf(stderr, "rectify: singular homography\n"); free(lum); free(px); return 1; }
+    if (zy_solve8(A, hv)) { fprintf(stderr, "rectify: singular homography\n"); free(cls); free(lum); free(px); return 1; }
+    {   /* mid-edge finder anchors: predict their photo positions from the
+           corner homography, match nearest cluster centres, LSQ-refit over
+           corners+mids via normal equations. Absent on pre-row95 posters
+           (0 matches -> corner homography unchanged). A completed (guessed)
+           corner thus gets outvoted by real mid anchors. */
+        double mids_p[4][2] = {{CW / 2.0, pc[0][1]}, {CW / 2.0, pc[2][1]}, {pc[0][0], CH / 2.0}, {pc[1][0], CH / 2.0}};
+        double mids_f[4][2]; int nmid = 0;
+        double mtol = 0.05 * (pw + ph) * 0.5;
+        for (int mi = 0; mi < 4; ++mi) {
+            double den = hv[6] * mids_p[mi][0] + hv[7] * mids_p[mi][1] + 1.0;
+            if (fabs(den) < 1e-9) continue;
+            double pxp = (hv[0] * mids_p[mi][0] + hv[1] * mids_p[mi][1] + hv[2]) / den;
+            double pyp = (hv[3] * mids_p[mi][0] + hv[4] * mids_p[mi][1] + hv[5]) / den;
+            double bd2 = mtol * mtol; int bi = -1;
+            for (size_t ci = 0; ci < ncl; ++ci) {
+                if (cls[ci].n < 3) continue;
+                double dd = (cls[ci].x - pxp) * (cls[ci].x - pxp) + (cls[ci].y - pyp) * (cls[ci].y - pyp);
+                if (dd < bd2) { bd2 = dd; bi = (int)ci; }
+            }
+            if (bi < 0) continue;
+            double mx2 = cls[bi].x, my2 = cls[bi].y, nc2;
+            int xi = (int)(mx2 + 0.5), yi = (int)(my2 + 0.5);
+            if (xi >= 0 && xi < pw && zy_scan_center(lum, pw, ph, thr, xi, yi, 1, &nc2) && fabs(nc2 - my2) < 60) my2 = nc2;
+            xi = (int)(mx2 + 0.5); yi = (int)(my2 + 0.5);
+            if (yi >= 0 && yi < ph && zy_scan_center(lum, pw, ph, thr, xi, yi, 0, &nc2) && fabs(nc2 - mx2) < 60) mx2 = nc2;
+            mids_p[nmid][0] = mids_p[mi][0]; mids_p[nmid][1] = mids_p[mi][1];
+            mids_f[nmid][0] = mx2; mids_f[nmid][1] = my2; nmid++;
+        }
+        if (nmid > 0) {
+            double ATA[8][9]; memset(ATA, 0, sizeof ATA);
+            for (int pi = 0; pi < 4 + nmid; ++pi) {
+                double x = pi < 4 ? pc[pi][0] : mids_p[pi - 4][0];
+                double y = pi < 4 ? pc[pi][1] : mids_p[pi - 4][1];
+                double X = pi < 4 ? fp[pi][0] : mids_f[pi - 4][0];
+                double Y = pi < 4 ? fp[pi][1] : mids_f[pi - 4][1];
+                double rows[2][8] = {{x,y,1,0,0,0,-X*x,-X*y},{0,0,0,x,y,1,-Y*x,-Y*y}};
+                double rhs[2] = {X, Y};
+                for (int r = 0; r < 2; ++r)
+                    for (int c1 = 0; c1 < 8; ++c1) {
+                        for (int c2 = 0; c2 < 8; ++c2) ATA[c1][c2] += rows[r][c1] * rows[r][c2];
+                        ATA[c1][8] += rows[r][c1] * rhs[r];
+                    }
+            }
+            double hv2[8];
+            if (!zy_solve8(ATA, hv2)) {
+                memcpy(hv, hv2, sizeof hv);
+                fprintf(stderr, "rectify: mid-edge finders matched %d/4, LSQ homography refit\n", nmid);
+            }
+        }
+    }
+    free(cls);
     uint16_t *out = calloc((size_t)CW * CH * pnch, sizeof(uint16_t));
     if (!out) { free(lum); free(px); return 1; }
     for (int Y = 0; Y < CH; ++Y) {
