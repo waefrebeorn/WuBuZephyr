@@ -25,33 +25,70 @@ static void *xmalloc(size_t n) { return malloc(n ? n : 1); }
 
 /* ---------------- FFT (iterative radix-2) ---------------- */
 
+/* per-size FFT tables: bit-reversal indices + forward twiddles e^{-2pi i k/n}.
+   Replaces both the bit-reversal walk and the multiplicative twiddle
+   recurrence (2 saved mults/butterfly, no recurrence drift). */
+typedef struct { int n; int *rev; float *ct, *st; } ZFFT;
+static ZFFT zy_fftc[8];
+static const ZFFT *zy_fft_tab(int n)
+{
+    for (int s = 0; s < 8; ++s) if (zy_fftc[s].n == n) return &zy_fftc[s];
+    for (int s = 0; s < 8; ++s) {
+        if (zy_fftc[s].n == 0) {
+            ZFFT *T = &zy_fftc[s];
+            T->n = n;
+            T->rev = (int *)xmalloc(sizeof(int) * (size_t)n);
+            T->ct = (float *)xmalloc(sizeof(float) * (size_t)(n / 2 + 1));
+            T->st = (float *)xmalloc(sizeof(float) * (size_t)(n / 2 + 1));
+            int bits = 0; while ((1 << bits) < n) bits++;
+            for (int i = 0; i < n; ++i) {
+                int r = 0;
+                for (int b = 0; b < bits; ++b) if (i & (1 << b)) r |= 1 << (bits - 1 - b);
+                T->rev[i] = r;
+            }
+            for (int k = 0; k <= n / 2; ++k) {
+                double ang = -2.0 * 3.14159265358979323846 * (double)k / (double)n;
+                T->ct[k] = (float)cos(ang); T->st[k] = (float)sin(ang);
+            }
+            return T;
+        }
+    }
+    return NULL;
+}
+
 static void fft_run(float *re, float *im, int n, int inverse)
 {
-    /* bit reversal */
-    for (int i = 1, j = 0; i < n; ++i) {
-        int bit = n >> 1;
-        for (; j & bit; bit >>= 1) j ^= bit;
-        j ^= bit;
-        if (i < j) {
-            float t;
-            t = re[i]; re[i] = re[j]; re[j] = t;
-            t = im[i]; im[i] = im[j]; im[j] = t;
+    const ZFFT *T = (n >= 4 && (n & (n - 1)) == 0) ? zy_fft_tab(n) : NULL;
+    if (!T) {
+        /* non-power-of-two fallback (unused by current callers) */
+        for (int i = 1, j = 0; i < n; ++i) {
+            int bit = n >> 1;
+            for (; j & bit; bit >>= 1) j ^= bit;
+            j ^= bit;
+            if (i < j) { float t; t = re[i]; re[i] = re[j]; re[j] = t; t = im[i]; im[i] = im[j]; im[j] = t; }
+        }
+    } else {
+        for (int i = 0; i < n; ++i) {
+            int j = T->rev[i];
+            if (i < j) {
+                float t;
+                t = re[i]; re[i] = re[j]; re[j] = t;
+                t = im[i]; im[i] = im[j]; im[j] = t;
+            }
         }
     }
     for (int len = 2; len <= n; len <<= 1) {
-        float ang = 2.0f * (float)ZY_PI / (float)len * (inverse ? 1.0f : -1.0f);
-        float wr = cosf(ang), wi = sinf(ang);
+        int stride = n / len;
         for (int i = 0; i < n; i += len) {
-            float cwr = 1.0f, cwi = 0.0f;
             for (int k = 0; k < len / 2; ++k) {
+                float cwr, cwi;
+                if (T) { int idx = k * stride; cwr = T->ct[idx]; cwi = inverse ? -T->st[idx] : T->st[idx]; }
+                else { float ang = 2.0f * (float)ZY_PI / (float)len * (inverse ? 1.0f : -1.0f) * (float)k; cwr = cosf(ang); cwi = sinf(ang); }
                 int a = i + k, b = i + k + len / 2;
                 float vr = re[b] * cwr - im[b] * cwi;
                 float vi = re[b] * cwi + im[b] * cwr;
                 re[b] = re[a] - vr; im[b] = im[a] - vi;
                 re[a] += vr;        im[a] += vi;
-                float nwr = cwr * wr - cwi * wi;
-                cwi = cwr * wi + cwi * wr;
-                cwr = nwr;
             }
         }
     }
