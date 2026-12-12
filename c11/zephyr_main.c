@@ -4541,7 +4541,23 @@ static int do_gaad_decode(const char *poster_png, const char *out_wav, int gl_it
         if (!tile) break;
         /* bilinear upsample: nearest resampling corrupts the block-averaged
            ZH header (measured: garbage res -> OOB read in decode_core);
-           bilinear preserves block-constant header values */
+           bilinear preserves block-constant header values.
+           row171 A/B: ZY_GAAD_NEAREST=1 selects nearest extraction for
+           measurement (Python sim: ls 3.46 vs bilinear 4.79 on flat
+           composite; adoption gated on header-safety verification). */
+        if (getenv("ZY_GAAD_NEAREST")) {
+            for (int yy = 0; yy < res; ++yy) {
+                int sy = (int)(((yy + 0.5f) * (float)rh / (float)res));
+                if (sy >= rh) sy = rh - 1; if (sy < 0) sy = 0;
+                for (int xx = 0; xx < res; ++xx) {
+                    int sx = (int)(((xx + 0.5f) * (float)rw / (float)res));
+                    if (sx >= rw) sx = rw - 1; if (sx < 0) sx = 0;
+                    memcpy(tile + ((size_t)yy * res + xx) * (size_t)pnch,
+                           canvas + ((size_t)(ry + sy) * pw + (rx + sx)) * (size_t)pnch,
+                           sizeof(uint16_t) * (size_t)pnch);
+                }
+            }
+        } else
         for (int yy = 0; yy < res; ++yy) {
             float fy = ((yy + 0.5f) * (float)rh / (float)res) - 0.5f;
             int y0 = (int)floorf(fy); float wy = fy - (float)y0;
