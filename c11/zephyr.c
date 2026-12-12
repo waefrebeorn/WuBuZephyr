@@ -2110,6 +2110,12 @@ int zephyr_decode_quat(const ZephyrParams *p, const uint16_t *rgba16, int W, int
             sr2.cosp[o] = sr2.mag[o] > 1e-12f ? rr / sr2.mag[o] : 1.0f;
         }
     }
+    { const char *qgl = getenv("ZY_QUAT_GL"); /* row191: env-gated GL polish A/B */
+      if (qgl && qgl[0] && qgl[0] != '0') {
+          int it = atoi(qgl); if (it < 1) it = 1; if (it > 64) it = 64;
+          gl_polish(&sl, p->n_fft, 0, n, it, 1);
+          gl_polish(&sr2, p->n_fft, 0, n, it, 1);
+      } }
     int rc = istft_run_map(&sl, p->n_fft, n, outL);
     if (!rc) rc = istft_run_map(&sr2, p->n_fft, n, outR);
     spec_free(&sl); spec_free(&sr2);

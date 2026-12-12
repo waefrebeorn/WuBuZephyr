@@ -5051,6 +5051,11 @@ static int do_quat_poster_decode(const char *in_png, const char *out_wav, Zephyr
        Digital path stays strict RGBA16. */
     int photo8 = 0;
     if (depth == 8 && Mq > 0 && (nch == 3 || nch == 4)) {
+        /* row191: photo8 tiles get GL polish inside decode_quat (phase is
+           smeared/absent after warp; logspec 1.116 -> 0.867 measured).
+           Digital path never sees this (exact stored phase; GL would
+           only add noise: 32 -> 20dB measured). Process-local env. */
+        { static char qglbuf[] = "ZY_QUAT_GL=8"; putenv(qglbuf); }
         uint16_t *exp2 = (uint16_t *)malloc(sizeof(uint16_t) * (size_t)W * H * 4);
         if (!exp2) { free(img); return 1; }
         for (size_t i2 = 0; i2 < (size_t)W * H; ++i2) {
@@ -5105,9 +5110,8 @@ static int do_quat_poster_decode(const char *in_png, const char *out_wav, Zephyr
         if (photo8) {
             /* row189: photo-warp destroys single-pixel header magic and
                alpha carries R-imag data (unavailable in RGB photos).
-               Force magic; peak bits survive approximately via x257
-               expansion (exponent byte intact). R stays zero-filled --
-               loud note printed once by caller via photo8 flag. */
+               Force magic; GL polish (setenv above) repairs phase
+               consistency for the smeared/absent stored phase. */
             tile[0] = (uint16_t)'Q' * 257; tile[4] = (uint16_t)'Z' * 257;
             { uint32_t bb = (uint32_t)tile[1] | ((uint32_t)tile[2] << 16);
               float pv; memcpy(&pv, &bb, 4);
