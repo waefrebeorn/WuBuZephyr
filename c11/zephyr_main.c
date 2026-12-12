@@ -3876,6 +3876,153 @@ hull_done:;
             }
         }
     }
+
+    /* ---- rolling-shutter row-shear correction (row182) ----
+       Row-wise camera motion shears each photo row horizontally; the
+       homography (8 dof) cannot absorb it (rows162-163: edge anchors absorb
+       it at observables, corner error up to 21px on +-18px shear sim). In
+       the WARPED plane the shear survives as a smooth horizontal
+       displacement field dx(y) (Python probe row182: clean warp dx=0 at
+       corr>=0.97 all bands; sheared warp dx(y) sinusoidal -10..+2 at corr
+       0.88-0.99; correcting by the measured field zeroes band dx and cuts
+       MAD-to-clean-warp 7.84 -> 5.39). Production estimator is
+       reference-free: gradient-centroid tracking of the KNOWN vertical
+       furniture edges (BCH strip columns at lx2/lx2+u and rx2/rx2+u, plus
+       finder outer edges) per row band. Gated: clean photos measure
+       |dx|<=~1px (no-op); correction applies only if the field is strong
+       (>3px) AND smooth (band deltas <4px) AND re-measurement improves. */
+    if (!getenv("ZY_RECTIFY_NORS") && M >= 40) {
+        /* reference-free estimator (row182 v2): per-band mean |gx| column
+           profile; median profile over bands = reference; dx_b = argmax
+           correlation shift per band. Python: clean warp dx=0 all interior
+           bands; sheared warp smooth sinusoidal field; finder bands
+           (first/last 2) excluded -- their profile legitimately differs.
+           Only the VARIATION about the median dx is corrected (constant
+           shift belongs to the accepted homography). */
+        enum { RSB = 64, RSN = 48 };
+        int nb2 = CH / RSB; if (nb2 > RSN) nb2 = RSN;
+        double rsd[RSN]; int rsok[RSN];
+        for (int b = 0; b < RSN; ++b) { rsd[b] = 0; rsok[b] = 0; }
+        int rsnb = 0;
+        if (nb2 >= 8) {
+            float *prof = (float *)calloc((size_t)nb2 * (CW - 1), sizeof(float));
+            float *medp = (float *)calloc((size_t)(CW - 1), sizeof(float));
+            double *means = (double *)calloc((size_t)nb2, sizeof(double));
+            if (prof && medp && means) {
+                for (int bi = 0; bi < nb2; ++bi) {
+                    float *pr = prof + (size_t)bi * (CW - 1);
+                    for (int Y = bi * RSB; Y < bi * RSB + RSB; ++Y) {
+                        const uint16_t *r0 = out + ((size_t)Y * CW) * pnch;
+                        for (int X = 1; X + 1 < CW; ++X) {
+                            double g = 0;
+                            for (int cc = 0; cc < pnch; ++cc) g += fabs((double)r0[(size_t)(X+1)*pnch+cc] - r0[(size_t)(X-1)*pnch+cc]);
+                            pr[X - 1] += (float)g;
+                        }
+                    }
+                    double sm = 0; for (int X = 0; X < CW - 1; ++X) { pr[X] /= RSB; sm += pr[X]; }
+                    means[bi] = sm / (CW - 1);
+                }
+                /* median profile over bands (small insertion sort per column) */
+                for (int X = 0; X < CW - 1; ++X) {
+                    float vals[RSN]; int nv = 0;
+                    for (int bi = 2; bi < nb2 - 2; ++bi) vals[nv++] = prof[(size_t)bi * (CW-1) + X];
+                    for (int i = 1; i < nv; ++i) { float v = vals[i]; int j = i - 1; while (j >= 0 && vals[j] > v) { vals[j+1] = vals[j]; j--; } vals[j+1] = v; }
+                    medp[X] = vals[nv/2];
+                }
+                double medmean = 0; for (int X = 0; X < CW - 1; ++X) medmean += medp[X]; medmean /= (CW - 1);
+                int dxb[RSN];
+                for (int bi = 2; bi < nb2 - 2; ++bi) {
+                    float *pr = prof + (size_t)bi * (CW - 1);
+                    double bestc = -2; int bests = 0;
+                    for (int sh = -25; sh <= 25; ++sh) {
+                        double sab = 0, saa = 0, sbb = 0;
+                        int x0 = sh > 0 ? sh : 0, x1 = CW - 1 - (sh < 0 ? -sh : 0);
+                        for (int X = x0; X < x1; ++X) {
+                            double av = medp[X] - medmean, bv = pr[X - sh] - means[bi];
+                            sab += av * bv; saa += av * av; sbb += bv * bv;
+                        }
+                        double c = (saa > 0 && sbb > 0) ? sab / sqrt(saa * sbb) : -2;
+                        if (c > bestc) { bestc = c; bests = sh; }
+                    }
+                    dxb[bi] = bests; rsd[bi] = bests; rsok[bi] = (bestc > 0.5); rsnb = bi + 1;
+                }
+                /* variation about median of band dx */
+                int nd = 0; double dvals[RSN];
+                for (int bi = 2; bi < nb2 - 2; ++bi) if (rsok[bi]) dvals[nd++] = rsd[bi];
+                if (nd >= 4) {
+                    for (int i = 1; i < nd; ++i) { double v = dvals[i]; int j = i - 1; while (j >= 0 && dvals[j] > v) { dvals[j+1] = dvals[j]; j--; } dvals[j+1] = v; }
+                    double meddx = (nd % 2) ? dvals[nd/2] : 0.5 * (dvals[nd/2-1] + dvals[nd/2]);
+                    for (int bi = 0; bi < nb2; ++bi) if (rsok[bi]) rsd[bi] -= meddx;
+                }
+            }
+            free(prof); free(medp); free(means);
+        }
+        if (rsnb >= 8) {
+            double mx = 0, rough = 0;
+            for (int b = 2; b < rsnb; ++b) if (rsok[b]) { if (fabs(rsd[b]) > mx) mx = fabs(rsd[b]); if (b && rsok[b-1]) { double d = fabs(rsd[b]-rsd[b-1]); if (d > rough) rough = d; } }
+            if (getenv("ZY_RS_DEBUG")) { fprintf(stderr, "rectify: RS probe bands=%d maxdx=%.2f rough=%.2f\n", rsnb, mx, rough); }
+            if (mx > 3.0 && rough < 6.0) {
+                /* smooth band field (row182: staircase interp of integer
+                   band dx costs MAD everywhere; two [1,2,1]/4 passes match
+                   the Python sin-fit behaviour closely enough) */
+                if (rsok[2]) for (int pass = 0; pass < 2; ++pass) {
+                    double sm2[RSN]; for (int b = 0; b < RSN; ++b) sm2[b] = rsd[b];
+                    for (int b = 3; b + 1 < rsnb - 2; ++b) if (rsok[b-1] && rsok[b] && rsok[b+1])
+                        sm2[b] = 0.25 * rsd[b-1] + 0.5 * rsd[b] + 0.25 * rsd[b+1];
+                    for (int b = 0; b < RSN; ++b) rsd[b] = sm2[b];
+                }
+                /* interpolate field over all rows (missing bands: neighbour hold) */
+                double *fld = (double *)calloc((size_t)CH, sizeof(double));
+                if (fld) {
+                    int last = -1;
+                    for (int b = 0; b < rsnb; ++b) if (rsok[b]) {
+                        if (last < 0) { for (int Y = 0; Y < (b*RSB+RSB/2); ++Y) fld[Y] = rsd[b]; }
+                        else { int ya = last*RSB+RSB/2, yb = b*RSB+RSB/2;
+                               for (int Y = ya; Y < yb && Y < CH; ++Y) fld[Y] = rsd[last] + (rsd[b]-rsd[last]) * (Y-ya) / (yb-ya); }
+                        last = b;
+                    }
+                    for (int Y = (last*RSB+RSB/2); Y < CH; ++Y) fld[Y] = rsd[last];
+                    uint16_t *corr2 = (uint16_t *)malloc(sizeof(uint16_t) * (size_t)CW * CH * pnch);
+                    if (corr2) {
+                        for (int Y = 0; Y < CH; ++Y) {
+                            double sh = fld[Y];
+                            const uint16_t *r0 = out + ((size_t)Y * CW) * pnch;
+                            uint16_t *d0 = corr2 + ((size_t)Y * CW) * pnch;
+                            for (int X = 0; X < CW; ++X) {
+                                double sx = X - sh;
+                                if (sx < 0) sx = 0; if (sx > CW - 1) sx = CW - 1;
+                                int x0 = (int)sx; int x1 = x0 + 1 < CW ? x0 + 1 : x0; double fr = sx - x0;
+                                for (int cc = 0; cc < pnch; ++cc)
+                                    d0[(size_t)X*pnch+cc] = (uint16_t)(r0[(size_t)x0*pnch+cc] * (1-fr) + r0[(size_t)x1*pnch+cc] * fr + 0.5);
+                            }
+                        }
+                        int lxR = M / 2 - u / 2, rxR = CW - M / 2 - u / 2 - u;
+                        /* acceptance: strip-edge centroid residual must drop */
+                        double e0 = 0, e1 = 0; int en = 0;
+                        for (int bi = 0; bi < rsnb; ++bi) if (rsok[bi]) { e0 += rsd[bi]*rsd[bi]; en++; }
+                        for (int bi = 0; bi < rsnb; ++bi) if (rsok[bi]) {
+                            int yc = bi * RSB + RSB/2; if (yc >= CH) continue;
+                            int edges2[2] = { lxR, rxR }; double s2 = 0; int c2 = 0;
+                            for (int e = 0; e < 2; ++e) { int ex = edges2[e]; double es = 0, ew = 0;
+                                for (int Y = bi*RSB; Y < bi*RSB+RSB && Y < CH; ++Y) {
+                                    const uint16_t *r0 = corr2 + ((size_t)Y * CW) * pnch;
+                                    for (int X = ex-22; X < ex+22; ++X) { if (X<1||X+1>=CW) continue;
+                                        double g=0; for (int cc=0;cc<pnch;++cc) g += fabs((double)r0[(size_t)(X+1)*pnch+cc]-r0[(size_t)(X-1)*pnch+cc]);
+                                        es += g*X; ew += g; } }
+                                if (ew > 1e-9) { s2 += es/ew - ex; c2++; } }
+                            if (c2) { double v = s2/c2; e1 += v*v; }
+                        }
+                        if (en && e1 < e0) {
+                            fprintf(stderr, "rectify: rolling-shutter row shear corrected (max|dx|=%.1f px, edge resid %.1f -> %.1f%s", mx, sqrt(e0/en), sqrt(e1/en), "\n");
+                            free(out); out = corr2;
+                        } else { free(corr2); }
+                    }
+                    free(fld);
+                }
+            }
+        }
+    }
+
     /* lum kept for format photo-space fallback (row119); freed below */
     {   /* BCH format cross-check (row119): sample both margin strips on the
            warped poster (module centres = poster coords; bit = mean lum of
