@@ -3939,7 +3939,7 @@ hull_done:;
                             }
                             if (zy_bch_decode63(cw3, &mt)) {
                                 int tcw, tch, tg, td, tr2, tp; zy_fmt_unpack(mt, &tcw, &tch, &tg, &td, &tr2, &tp);
-                                if (tcw <= 0 || tch <= 0) continue;
+                                if (tcw <= 0 || tch <= 0 || tr2 < 1 || tr2 > 126 || (mt & 3ULL) != 1 || !(tp==0 || (tp>=2 && tp<=33))) continue; /* row181 oracle hardening */
                                 cwL = cw3; done = 1;
                                 fprintf(stderr, "rectify: format block recovered via photo-space strip (stretch %.2f off %d)\n", st3, off);
                             }
@@ -3951,6 +3951,42 @@ hull_done:;
 
         uint64_t mL = 0, mR = 0;
         okL = zy_bch_decode63(cwL, &mL); okR = zy_bch_decode63(cwR, &mR);
+        /* row181 plausibility gate: a bounded-distance BCH decoder accepts
+           ~4% of RANDOM words (radius-4 balls cover 2^-24 * ~2^19.2 of the
+           space), so on destroyed strips a lone "decode" is usually noise
+           miscorrection -- measured false accept on combo warp (all-255
+           fields) while CPU path reported unreadable. Genuine payloads are
+           constrained by the writer (encoder above): canvas/32 in
+           [1,255], res/16 in [1,126] AND T%16==0 (res multiple of 16 --
+           every ladder rung qualifies), low 2 bits = sync 01, top 5 bits
+           of msg39 are shortening zeros. Reject decodes outside the
+           writer's image; require both copies to agree when both decode. */
+        if (okL || okR) {
+            int pl = 0;
+            /* writer invariants (encoder at print-margin build): canvas/32
+               in [1,255] (any byte), res16=T/16 in [1,126] only when
+               T%16==0, parK1 = 0 or [2,33] (K+1, K<=32; 1 never written),
+               low2 = sync 01. (The "top 5 bits zero" shortening note is
+               stale vs the current 39-bit packing -- cw32 high bits live
+               there legitimately; do NOT gate on them. row181.) */
+            if (okL) { int a,b,c,d,e,f; zy_fmt_unpack(mL,&a,&b,&c,&d,&e,&f);
+                pl = a>=1 && b>=1 && e>=1 && e<=126 && (mL & 3ULL)==1 && (f==0 || (f>=2 && f<=33)); }
+            int pr = 0;
+            if (okR) { int a,b,c,d,e,f; zy_fmt_unpack(mR,&a,&b,&c,&d,&e,&f);
+                pr = a>=1 && b>=1 && e>=1 && e<=126 && (mR & 3ULL)==1 && (f==0 || (f>=2 && f<=33)); }
+            if (okL && okR && mL != mR) { /* copies disagree: prefer the one
+               whose canvas matches the sidecar (advisory cross-check below
+               still flags mismatches loudly); else keep L (row181 fix-up:
+               nuking both rejected genuine blocks when the R strip, sampled
+               under damage, miscorrected to a different codeword) */
+                int a1,b1,c1,d1,e1,f1,a2,b2,c2,d2,e2,f2;
+                zy_fmt_unpack(mL,&a1,&b1,&c1,&d1,&e1,&f1); zy_fmt_unpack(mR,&a2,&b2,&c2,&d2,&e2,&f2);
+                int mAt = (CW/32==a1 && CH/32==b1), mBt = (CW/32==a2 && CH/32==b2);
+                if (mAt && !mBt) pr = 0; else if (mBt && !mAt) pl = 0; }
+            if (!pl && !pr) { okL = okR = 0;
+                fprintf(stderr, "rectify: format block implausible (noise miscorrection rejected, row181)\n"); }
+            else if (okL && !pl) okL = 0; else if (okR && !pr) okR = 0;
+        }
         if (okL || okR) {
             uint64_t mm = okL ? mL : mR;
             int fcw, fch, fgate, fdepth, fres16, fpar;
