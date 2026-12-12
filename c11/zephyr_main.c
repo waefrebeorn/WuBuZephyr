@@ -1720,7 +1720,16 @@ static int do_gaad_shapes_encode(const char *in_wav, const char *out_png, Zephyr
             int capsum = 0;
             for (int i = 0; i < gt_k; ++i) {
                 long area = (long)lv[i].w * (long)lv[i].h;
-                int lr = area >= 512L * 512L ? 1024 : (area >= 256L * 256L ? 512 : 256);
+                /* row184: cap tier must IDENTICAL-match the encode tier
+                   (nearest ladder rung to sqrt(area), floor 256, cap T).
+                   The old coarse 1024/512/256 map over-capped rung-320
+                   leaves at the 512 rate (dur4 -> hop 666 > n_fft/2 warn,
+                   measured row172/184); cap now mirrors the encoder. */
+                double want = sqrt((double)area); double bd = 1e30; int lr = 256;
+                for (int ri = 0; ri < zy_res_ladder_n; ++ri) {
+                    double d = fabs(log((double)zy_res_ladder[ri].res) - log(want > 0 ? want : 256));
+                    if (d < bd) { bd = d; lr = zy_res_ladder[ri].res; } }
+                if (lr < 256) lr = 256;
                 if (lr > T) lr = T;
                 /* row156: duration cap from COLA/2 (hop <= n_fft/2), computed
                    per tier (was ladder dur_secs: 256->4s has hop 857 > 512,
