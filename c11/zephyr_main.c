@@ -4903,7 +4903,7 @@ static int do_quat_decode(const char *in_png, const char *out_wav, ZephyrParams 
    tiles:[{i,x,y,start_s}]}. Decode extracts tiles losslessly (canvas is
    the stored PNG; tiles are exact sub-rectangles) and concatenates. */
 static int poster_sidecar_val(const char *txt, const char *key);
-static int do_quat_poster_encode(const char *in_wav, const char *out_png, ZephyrParams *p, int tile_dur)
+static int do_quat_poster_encode(const char *in_wav, const char *out_png, ZephyrParams *p, int tile_dur, int print_margin) /* row189: print_margin>0 adds gaad-geometry margin for rectify photo path */
 {
     float *ch; int nch, sr; size_t frames;
     if (zephyr_wav_read(in_wav, &ch, &nch, &sr, &frames)) { fprintf(stderr, "cannot read %s\n", in_wav); return 1; }
@@ -4928,13 +4928,15 @@ static int do_quat_poster_encode(const char *in_wav, const char *out_png, Zephyr
         if (rc || TW < 16 || TH < 2) { free(ch); fprintf(stderr, "quat-poster: first tile encode failed (COLA?)\n"); return 1; }
     }
     int CW = cols * TW, CH = rows * TH;
-    uint16_t *canvas = calloc((size_t)CW * CH * 4, sizeof(uint16_t));
+    int Mq = print_margin > 0 ? print_margin : 0;
+    int OCW = CW + 2 * Mq, OCH = CH + 2 * Mq; /* outer canvas incl margin */
+    uint16_t *canvas = calloc((size_t)OCW * OCH * 4, sizeof(uint16_t));
     if (!canvas) { free(ch); return 1; }
     char jp[1200]; snprintf(jp, sizeof jp, "%s.quatposter.json", out_png);
     FILE *jf = fopen(jp, "w");
     if (!jf) { free(ch); free(canvas); return 1; }
-    fprintf(jf, "{\n  \"codec\": \"Zephyr-HD quat poster (C11)\",\n  \"sample_rate\": %d,\n  \"duration_secs\": %d,\n  \"tile_dur\": %d,\n  \"n_fft\": %d, \"res\": %d,\n  \"canvas\": [%d, %d], \"tile\": [%d, %d], \"tiles\": [\n",
-            sr, (int)((frames + sr - 1) / sr), tile_dur, p->n_fft, p->res, CW, CH, TW, TH);
+    fprintf(jf, "{\n  \"codec\": \"Zephyr-HD quat poster (C11)\",\n  \"sample_rate\": %d,\n  \"duration_secs\": %d,\n  \"tile_dur\": %d,\n  \"n_fft\": %d, \"res\": %d,\n  \"canvas\": [%d, %d], \"tile\": [%d, %d], \"depth\": 16, \"print_margin\": %d,\n  \"tiles\": [\n",
+            sr, (int)((frames + sr - 1) / sr), tile_dur, p->n_fft, p->res, OCW, OCH, TW, TH, Mq);
     int nfail = 0;
     for (int t = 0; t < ntiles; ++t) {
         float *L = calloc(tile_n, sizeof(float)), *R = calloc(tile_n, sizeof(float));
@@ -4947,19 +4949,74 @@ static int do_quat_poster_encode(const char *in_wav, const char *out_png, Zephyr
         int rc = zephyr_encode_quat(p, L, R, tile_n, tmp, &tw2, &th2);
         free(L); free(R);
         if (rc || tw2 != TW || th2 != TH) { free(tmp); nfail++; continue; }
-        int gx = (t % cols) * TW, gy = (t / cols) * TH;
+        int gx = Mq + (t % cols) * TW, gy = Mq + (t / cols) * TH;
         for (int y = 0; y < TH; ++y)
-            memcpy(canvas + ((size_t)(gy + y) * CW + gx) * 4, tmp + (size_t)y * TW * 4, sizeof(uint16_t) * TW * 4);
+            memcpy(canvas + ((size_t)(gy + y) * OCW + gx) * 4, tmp + (size_t)y * TW * 4, sizeof(uint16_t) * TW * 4);
         free(tmp);
         fprintf(jf, "    {\"i\": %d, \"x\": %d, \"y\": %d, \"start_s\": %d}%s\n", t, gx, gy, t * tile_dur, t + 1 < ntiles ? "," : "");
     }
     fprintf(jf, "  ]\n}\n");
     if (zy_close_write(jf, jp)) { free(ch); free(canvas); return 1; }
-    int rc = zephyr_png_write_gen(out_png, canvas, CW, CH, 4, 16);
+    if (Mq > 0) {
+        /* print-margin furniture, gaad geometry constants (u=M/10,
+           q=(M-7u)/2): quiet zone + 4 corner finders + quarter ticks +
+           step bars + 4 mid-edge finders. 16-bit values; alpha=65535. */
+        for (int yy = 0; yy < OCH; ++yy)
+            for (int xx = 0; xx < OCW; ++xx)
+                if (xx < Mq || yy < Mq || xx >= OCW - Mq || yy >= OCH - Mq) {
+                    uint16_t *pxp = canvas + ((size_t)yy * OCW + xx) * 4;
+                    pxp[0] = pxp[1] = pxp[2] = pxp[3] = 65535;
+                }
+        int u = Mq / 10; if (u < 2) u = 2;
+        int q = (Mq - 7 * u) / 2; if (q < 0) q = 0;
+        int fx[4] = {q, OCW - q - 7 * u, q, OCW - q - 7 * u};
+        int fy[4] = {q, q, OCH - q - 7 * u, OCH - q - 7 * u};
+        int mfx[4] = {OCW / 2 - 3 * u - u / 2, OCW / 2 - 3 * u - u / 2, q, OCW - q - 7 * u};
+        int mfy[4] = {q, OCH - q - 7 * u, OCH / 2 - 3 * u - u / 2, OCH / 2 - 3 * u - u / 2};
+        for (int f = 0; f < 8; ++f) {
+            int BX = f < 4 ? fx[f] : mfx[f - 4], BY = f < 4 ? fy[f] : mfy[f - 4];
+            if (f >= 4 && !(BX > q + 7 * u && BX + 7 * u < OCW - q - 7 * u && BY > q + 7 * u && BY + 7 * u < OCH - q - 7 * u)) continue;
+            for (int my = 0; my < 7; ++my)
+                for (int mx = 0; mx < 7; ++mx) {
+                    int blk = (mx == 0 || mx == 6 || my == 0 || my == 6) ||
+                              (mx >= 2 && mx <= 4 && my >= 2 && my <= 4);
+                    uint16_t v = blk ? 0 : 65535;
+                    for (int yy = BY + my * u; yy < BY + (my + 1) * u; ++yy)
+                        for (int xx = BX + mx * u; xx < BX + (mx + 1) * u; ++xx) {
+                            uint16_t *pxp = canvas + ((size_t)yy * OCW + xx) * 4;
+                            pxp[0] = pxp[1] = pxp[2] = pxp[3] = v;
+                        }
+                }
+        }
+        for (int k = 1; k <= 3; ++k) {
+            int tx = OCW * k / 4 - u / 2, ty0 = Mq / 2 - u / 2, ty1 = OCH - Mq / 2 - u / 2;
+            for (int yy = ty0; yy < ty0 + u; ++yy)
+                for (int xx = tx; xx < tx + u; ++xx) {
+                    uint16_t *pxp = canvas + ((size_t)yy * OCW + xx) * 4;
+                    pxp[0] = pxp[1] = pxp[2] = pxp[3] = 0;
+                }
+            for (int yy = ty1; yy < ty1 + u; ++yy)
+                for (int xx = tx; xx < tx + u; ++xx) {
+                    uint16_t *pxp = canvas + ((size_t)yy * OCW + xx) * 4;
+                    pxp[0] = pxp[1] = pxp[2] = pxp[3] = 0;
+                }
+        }
+        for (int s2 = 0; s2 < 8; ++s2) {
+            int sx = q + 7 * u + u + s2 * u, sy = Mq / 2 - u;
+            if (sx + u > OCW - Mq) break;
+            uint16_t v = (s2 % 2 == 0) ? 0 : 65535;
+            for (int yy = sy; yy < sy + 2 * u; ++yy)
+                for (int xx = sx; xx < sx + u; ++xx) {
+                    uint16_t *pxp = canvas + ((size_t)yy * OCW + xx) * 4;
+                    pxp[0] = pxp[1] = pxp[2] = pxp[3] = v;
+                }
+        }
+    }
+    int rc = zephyr_png_write_gen(out_png, canvas, OCW, OCH, 4, 16);
     free(canvas); free(ch);
     if (rc) { fprintf(stderr, "cannot write %s\n", out_png); return 1; }
     if (nfail) { fprintf(stderr, "quat-poster: WARNING %d tile(s) failed\n", nfail); if (nfail == ntiles) return 1; }
-    printf("quat-poster-encoded %d tiles -> %s (%dx%d RGBA16)\n", ntiles - nfail, out_png, CW, CH);
+    printf("quat-poster-encoded %d tiles -> %s (%dx%d RGBA16)\n", ntiles - nfail, out_png, OCW, OCH);
     return 0;
 }
 static int do_quat_poster_decode(const char *in_png, const char *out_wav, ZephyrParams *p)
@@ -4975,6 +5032,7 @@ static int do_quat_poster_decode(const char *in_png, const char *out_wav, Zephyr
     int tile_dur = poster_sidecar_val(txt, "\"tile_dur\"");
     int n_fft = poster_sidecar_val(txt, "\"n_fft\"");
     int res = poster_sidecar_val(txt, "\"res\"");
+    int Mq = poster_sidecar_val(txt, "\"print_margin\""); /* row189 photo bridge */
     /* tile dims from canvas array */
     int TW = 0, TH = 0;
     { const char *q = strstr(txt, "\"tile\": ["); if (q) { const char *c = strchr(q, '['); if (c) { TW = atoi(c + 1); const char *c2 = strchr(c + 1, ','); if (c2) TH = atoi(c2 + 1); } } }
@@ -4987,19 +5045,77 @@ static int do_quat_poster_decode(const char *in_png, const char *out_wav, Zephyr
     p->sample_rate = sr; p->duration_secs = tile_dur;
     uint16_t *img; int W, H, nch, depth;
     if (zephyr_png_read_gen(in_png, &img, &W, &H, &nch, &depth)) { fprintf(stderr, "cannot read %s\n", in_png); return 1; }
-    if (nch != 4 || depth != 16) { fprintf(stderr, "quat-poster-decode needs RGBA16 canvas\n"); free(img); return 1; }
-    int cols = (W + TW - 1) / TW;
+    /* row189: photo path -- an 8-bit rectified warp (3ch RGB or 4ch RGBA)
+       is accepted when the manifest carries print_margin: pixels expand
+       x257 to 16-bit (8-bit ceiling ~59dB >> quat codec ~33dB, row167).
+       Digital path stays strict RGBA16. */
+    int photo8 = 0;
+    if (depth == 8 && Mq > 0 && (nch == 3 || nch == 4)) {
+        uint16_t *exp2 = (uint16_t *)malloc(sizeof(uint16_t) * (size_t)W * H * 4);
+        if (!exp2) { free(img); return 1; }
+        for (size_t i2 = 0; i2 < (size_t)W * H; ++i2) {
+            exp2[i2*4+0] = (uint16_t)(img[i2*nch+0] * 257);
+            exp2[i2*4+1] = (uint16_t)(img[i2*nch+1] * 257);
+            exp2[i2*4+2] = (uint16_t)(img[i2*nch+2] * 257);
+            exp2[i2*4+3] = nch == 4 ? (uint16_t)(img[i2*nch+3] * 257) : 32768; /* row189: RGB photo has no alpha data; imag=0 neutral */
+        }
+        free(img); img = exp2; nch = 4; depth = 16; photo8 = 1;
+    }
+    if (nch != 4 || depth != 16) { fprintf(stderr, "quat-poster-decode needs RGBA16 canvas (or 8-bit warp + print_margin manifest)\n"); free(img); return 1; }
+    int innerW = W - 2 * Mq; if (innerW < TW) innerW = W;
+    int cols = (innerW + TW - 1) / TW;
     size_t tile_n = (size_t)sr * (size_t)tile_dur;
     float *allL = calloc((size_t)ntiles * tile_n, sizeof(float)), *allR = calloc((size_t)ntiles * tile_n, sizeof(float));
     uint16_t *tile = malloc(sizeof(uint16_t) * (size_t)TW * TH * 4);
     if (!allL || !allR || !tile) { free(img); free(allL); free(allR); free(tile); return 1; }
+    /* row189 photo8 peak sanitation: header peak bits are resampling-
+       contaminated; collect sane peaks across tiles, median substitutes
+       for insane ones (gain uncertainty bounded by tile-to-tile peak
+       variation; shape fidelity unaffected). */
+    float medpeak = 0.0f; int peak_fb = 0;
+    if (photo8) {
+        float pk[1024]; int npk = 0;
+        for (int t = 0; t < ntiles && npk < 1024; ++t) {
+            int gx0 = Mq + (t % cols) * TW, gy0 = Mq + (t / cols) * TH;
+            if (gx0 + TW > W || gy0 + TH > H) continue;
+            const uint16_t *hp = img + ((size_t)gy0 * W + gx0) * 4;
+            uint32_t bb = (uint32_t)hp[1] | ((uint32_t)hp[2] << 16);
+            float pv; memcpy(&pv, &bb, 4);
+            if (isfinite(pv) && pv > 0.0f && pv < 1e6f) pk[npk++] = pv;
+        }
+        if (npk) {
+            for (int i = 1; i < npk; ++i) { float v = pk[i]; int j = i - 1; while (j >= 0 && pk[j] > v) { pk[j+1] = pk[j]; j--; } pk[j+1] = v; }
+            medpeak = pk[npk / 2];
+        } else {
+            /* row189: NO tile header survived photo resampling (measured:
+               warp header pixels are mid-grey soup ~170-207, exponent byte
+               contaminated by data neighbours). Absolute peak is then
+               unrecoverable from pixels; fall back to peak=1 (shape-exact,
+               gain low by per-tile peak_true -- warned loudly below). */
+            medpeak = 1.0f; peak_fb = 1;
+        }
+    }
     int nfail = 0;
     for (int t = 0; t < ntiles; ++t) {
-        int gx = (t % cols) * TW, gy = (t / cols) * TH;
+        int gx = Mq + (t % cols) * TW, gy = Mq + (t / cols) * TH;
         if (gx + TW > W || gy + TH > H) { nfail++; continue; }
         for (int y = 0; y < TH; ++y)
             memcpy(tile + (size_t)y * TW * 4, img + ((size_t)(gy + y) * W + gx) * 4, sizeof(uint16_t) * TW * 4);
         float *L = allL + (size_t)t * tile_n, *R = allR + (size_t)t * tile_n;
+        if (photo8) {
+            /* row189: photo-warp destroys single-pixel header magic and
+               alpha carries R-imag data (unavailable in RGB photos).
+               Force magic; peak bits survive approximately via x257
+               expansion (exponent byte intact). R stays zero-filled --
+               loud note printed once by caller via photo8 flag. */
+            tile[0] = (uint16_t)'Q' * 257; tile[4] = (uint16_t)'Z' * 257;
+            { uint32_t bb = (uint32_t)tile[1] | ((uint32_t)tile[2] << 16);
+              float pv; memcpy(&pv, &bb, 4);
+              if ((peak_fb || !isfinite(pv) || pv <= 0.0f || pv > 1e6f) && medpeak > 0.0f) {
+                  uint32_t mb; memcpy(&mb, &medpeak, 4);
+                  tile[1] = (uint16_t)(mb & 0xFFFF); tile[2] = (uint16_t)(mb >> 16);
+              } }
+        }
         if (zephyr_decode_quat(p, tile, TW, TH, L, R, tile_n)) nfail++;
     }
     free(img); free(tile);
@@ -5012,6 +5128,7 @@ static int do_quat_poster_decode(const char *in_png, const char *out_wav, Zephyr
     int rc = zephyr_wav_write(out_wav, both, 2, sr, total, 1);
     free(both);
     if (rc) { fprintf(stderr, "cannot write %s\n", out_wav); return 1; }
+    if (photo8) fprintf(stderr, "quat-poster: PHOTO path (8-bit warp): R-imag unavailable from RGB photo (alpha neutralised); per-tile gain from header/median peak (fallback 1.0 = shape-exact, attenuated -- normalise on playback)\n");
     if (nfail) fprintf(stderr, "quat-poster: WARNING %d tile(s) failed (zero-filled)\n", nfail);
     printf("quat-poster-decoded %d tiles -> %s\n", ntiles - nfail, out_wav);
     return 0;
@@ -5314,7 +5431,7 @@ int main(int argc, char **argv)
     if (!strcmp(cmd, "gaad-decode")) return do_gaad_decode(in, out, p.gl_iters);
     if (!strcmp(cmd, "quat-encode")) return do_quat_encode(in, out, &p);
     if (!strcmp(cmd, "quat-decode")) return do_quat_decode(in, out, &p);
-    if (!strcmp(cmd, "quat-poster-encode")) return do_quat_poster_encode(in, out, &p, p.duration_secs);
+    if (!strcmp(cmd, "quat-poster-encode")) return do_quat_poster_encode(in, out, &p, p.duration_secs, print_margin);
     if (!strcmp(cmd, "quat-poster-decode")) return do_quat_poster_decode(in, out, &p);
     if (!strcmp(cmd, "semantic")) return do_semantic(in, out);
     if (!strcmp(cmd, "quat-vision")) return do_quat_vision(in, out);

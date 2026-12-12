@@ -2080,6 +2080,7 @@ int zephyr_decode_quat(const ZephyrParams *p, const uint16_t *rgba16, int W, int
     if (rgba16[0] != (uint16_t)'Q' * 257 || rgba16[4] != (uint16_t)'Z' * 257) return -1;
     uint32_t bits = (uint32_t)rgba16[1] | ((uint32_t)rgba16[2] << 16);
     float peak; memcpy(&peak, &bits, 4);
+    if (!isfinite(peak) || peak <= 0.0f || peak > 1e6f) return -1; /* row189: corrupt header must never emit NaN audio */
     Spec sl, sr2;
     memset(&sl, 0, sizeof sl); memset(&sr2, 0, sizeof sr2);
     sl.bins = bins; sl.frames = frames; sr2.bins = bins; sr2.frames = frames;
