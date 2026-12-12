@@ -5125,10 +5125,23 @@ static int do_quat_poster_decode(const char *in_png, const char *out_wav, Zephyr
     if (!both) { free(allL); free(allR); return 1; }
     memcpy(both, allL, total * sizeof(float)); memcpy(both + total, allR, total * sizeof(float));
     free(allL); free(allR);
+    if (photo8) {
+        /* row190: absolute gain is unrecoverable from normalised pixels
+           (scale invariance: the peak element attains |comp|=peak by
+           construction -- no absolute anchor; header bits are resampling
+           soup). With the peak=1 fallback all tiles share one wrong
+           constant so relative dynamics survive; apply ONE global
+           loudness normalisation (RMS -> 0.1) rather than per-tile
+           pumping. Documented approximation, warned loudly. */
+        double ss = 0; size_t nn2 = total * 2;
+        for (size_t i2 = 0; i2 < nn2; ++i2) ss += (double)both[i2] * both[i2];
+        double rms = nn2 ? sqrt(ss / nn2) : 0;
+        if (rms > 1e-12) { float gsc = (float)(0.1 / rms); for (size_t i2 = 0; i2 < nn2; ++i2) both[i2] *= gsc; }
+        fprintf(stderr, "quat-poster: PHOTO path (8-bit warp): R-imag unavailable from RGB photo (alpha neutralised); gain normalised globally (RMS->0.1)%s\n", peak_fb ? " [peak fallback=1: header bits destroyed]" : "");
+    }
     int rc = zephyr_wav_write(out_wav, both, 2, sr, total, 1);
     free(both);
     if (rc) { fprintf(stderr, "cannot write %s\n", out_wav); return 1; }
-    if (photo8) fprintf(stderr, "quat-poster: PHOTO path (8-bit warp): R-imag unavailable from RGB photo (alpha neutralised); per-tile gain from header/median peak (fallback 1.0 = shape-exact, attenuated -- normalise on playback)\n");
     if (nfail) fprintf(stderr, "quat-poster: WARNING %d tile(s) failed (zero-filled)\n", nfail);
     printf("quat-poster-decoded %d tiles -> %s\n", ntiles - nfail, out_wav);
     return 0;
