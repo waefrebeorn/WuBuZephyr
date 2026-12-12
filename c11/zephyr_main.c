@@ -1968,7 +1968,7 @@ static int do_gaad_shapes_encode(const char *in_wav, const char *out_png, Zephyr
             size_t a = (size_t)lv[i].w * (size_t)lv[i].h;
             if (a <= besta) { besta = a; mini = i; } /* tie -> deepest spiral leaf */
         }
-        if (mini >= 0 && lv[mini].w >= 8 && lv[mini].h >= 8) {
+        if (mini >= 0 && lv[mini].w >= 8 && lv[mini].h >= 8 && getenv("ZY_GAAD_MINI")) { /* row178: mini measured harmful to composite decode (4.261 vs 1.292); opt-in aesthetic only */
             uint16_t *snap = (uint16_t *)malloc(sizeof(uint16_t) * (size_t)poster * (size_t)poster_h * (size_t)nch_out);
             if (snap) {
                 memcpy(snap, canvas, sizeof(uint16_t) * (size_t)poster * (size_t)poster_h * (size_t)nch_out);
