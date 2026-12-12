@@ -1044,10 +1044,13 @@ static int header_read(const uint16_t *rgb, int w, int nch, float maxv, ZephyrPa
 }
 
 const ZyResRung zy_res_ladder[] = {
-    {128, 1024, 2}, {192, 1024, 3}, {256, 1024, 4}, {320, 1024, 4},
-    {384, 1024, 4}, {512, 1024, 4}, {640, 1024, 8}, {768, 1024, 8},
-    {1024, 1024, 8}, {1536, 1024, 12}, {2048, 1024, 16}, {3072, 1024, 24},
-    {4096, 1024, 32}, {6144, 1024, 48}, {8192, 1024, 64},
+    /* dur_secs = COLA/2 cap floor((res-32)*n_fft/2/48000) at 48kHz (row185:
+       was pre-COLA-guard values sitting in the warn zone for res<512;
+       field is informational -- caps are computed, not read) */
+    {128, 1024, 1}, {192, 1024, 1}, {256, 1024, 2}, {320, 1024, 3},
+    {384, 1024, 3}, {512, 1024, 5}, {640, 1024, 6}, {768, 1024, 7},
+    {1024, 1024, 10}, {1536, 1024, 16}, {2048, 1024, 21}, {3072, 1024, 32},
+    {4096, 1024, 43}, {6144, 1024, 65}, {8192, 1024, 87},
 };
 const int zy_res_ladder_n = (int)(sizeof(zy_res_ladder) / sizeof(zy_res_ladder[0]));
 int zephyr_ladder_fft(int res)
