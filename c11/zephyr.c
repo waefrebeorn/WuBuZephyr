@@ -816,14 +816,14 @@ static void zy_ramp17_rgb(const float T[17][3], float x, float *r, float *g, flo
 typedef void (*zy_ramp_fn)(float, float *, float *, float *);
 static float zy_ramp_invert(zy_ramp_fn fn, float r, float g, float b)
 {
-    static float LUT[4][257][3];
-    static int lut_which[4];
-    static zy_ramp_fn lut_fn[4];
+    static float LUT[8][257][3];
+    static int lut_which[8];
+    static zy_ramp_fn lut_fn[8];
     int slot = -1;
-    for (int k = 0; k < 4; ++k) if (lut_fn[k] == fn) { slot = k; break; }
+    for (int k = 0; k < 8; ++k) if (lut_fn[k] == fn) { slot = k; break; }
     if (slot < 0) {
         slot = 0;
-        for (int k = 0; k < 4; ++k) if (!lut_which[k]) { slot = k; break; }
+        for (int k = 0; k < 8; ++k) if (!lut_which[k]) { slot = k; break; }
         lut_fn[slot] = fn; lut_which[slot] = 1;
         for (int i = 0; i <= 256; ++i) fn((float)i / 256.0f, &LUT[slot][i][0], &LUT[slot][i][1], &LUT[slot][i][2]);
     }
@@ -888,6 +888,33 @@ static const float ZY_TURBO[17][3] = {
 static void turbo_rgb(float x, float *r, float *g, float *b) { zy_ramp17_rgb(ZY_TURBO, x, r, g, b); }
 static void magma_rgb(float x, float *r, float *g, float *b) { zy_ramp17_rgb(ZY_MAGMA, x, r, g, b); }
 static void inferno_rgb(float x, float *r, float *g, float *b) { zy_ramp17_rgb(ZY_INFERNO, x, r, g, b); }
+/* row193: canonical plasma (d3 viridis.js table, row150 fetch) + cubehelix
+   default (Green; d3 interpolateCubehelixLong 300->-240 long arc) */
+static const float ZY_PLASMA_CANON[17][3] = {
+    {0.0510f, 0.0314f, 0.5294f}, {0.1922f, 0.0196f, 0.5922f},
+    {0.2980f, 0.0078f, 0.6314f}, {0.4000f, 0.0000f, 0.6549f},
+    {0.4941f, 0.0118f, 0.6588f}, {0.5843f, 0.0667f, 0.6314f},
+    {0.6667f, 0.1373f, 0.5843f}, {0.7373f, 0.2078f, 0.5294f},
+    {0.8000f, 0.2784f, 0.4706f}, {0.8510f, 0.3451f, 0.4157f},
+    {0.8980f, 0.4196f, 0.3647f}, {0.9412f, 0.4980f, 0.3098f},
+    {0.9725f, 0.5804f, 0.2549f}, {0.9922f, 0.6706f, 0.2000f},
+    {0.9922f, 0.7647f, 0.1569f}, {0.9765f, 0.8667f, 0.1451f},
+    {0.9412f, 0.9765f, 0.1294f},
+};
+static const float ZY_CUBEHELIX[17][3] = {
+    {0.0000f, 0.0000f, 0.0000f}, {0.0116f, 0.0849f, 0.0811f},
+    {0.0273f, 0.1721f, 0.1391f}, {0.0527f, 0.2579f, 0.1777f},
+    {0.0922f, 0.3392f, 0.2021f}, {0.1478f, 0.4137f, 0.2188f},
+    {0.2199f, 0.4801f, 0.2343f}, {0.3066f, 0.5381f, 0.2550f},
+    {0.4047f, 0.5883f, 0.2864f}, {0.5093f, 0.6324f, 0.3326f},
+    {0.6150f, 0.6728f, 0.3958f}, {0.7160f, 0.7125f, 0.4760f},
+    {0.8067f, 0.7545f, 0.5713f}, {0.8827f, 0.8019f, 0.6777f},
+    {0.9408f, 0.8575f, 0.7894f}, {0.9796f, 0.9232f, 0.8994f},
+    {1.0000f, 1.0000f, 1.0000f},
+};
+static void plasma_canon_rgb(float x, float *r, float *g, float *b) { zy_ramp17_rgb(ZY_PLASMA_CANON, x, r, g, b); }
+static void cubehelix_rgb(float x, float *r, float *g, float *b) { zy_ramp17_rgb(ZY_CUBEHELIX, x, r, g, b); }
+
 static float cividis_invert(float r, float g, float b)
 {
     static float LUT[257][3];
@@ -981,7 +1008,7 @@ static void header_write(uint16_t *rgb, int w, int nch, float maxv, const Zephyr
         for (int yy = 0; yy < ZY_HEADER_H; ++yy)
             for (int xx = 0; xx < hbw; ++xx) {
                 uint16_t *px = rgb + ((size_t)yy * w + m2blk + xx) * (size_t)nch;
-                int miscv2 = ((p->gate_mode & 16384) ? 1 : 0) | ((p->gate_mode & 32768) ? 2 : 0) | ((p->gate_mode & 65536) ? 4 : 0) | ((p->gate_mode & 131072) ? 8 : 0);
+                int miscv2 = ((p->gate_mode & 16384) ? 1 : 0) | ((p->gate_mode & 32768) ? 2 : 0) | ((p->gate_mode & 65536) ? 4 : 0) | ((p->gate_mode & 131072) ? 8 : 0) | ((p->gate_mode & 262144) ? 16 : 0) | ((p->gate_mode & 524288) ? 32 : 0); /* row193: +cubehelix/plasma-canon */
                 uint16_t mv2 = (uint16_t)(miscv2 * sc + 0.5f);
                 px[0] = px[1] = px[2] = mv2;
             }
@@ -1038,7 +1065,7 @@ static int header_read(const uint16_t *rgb, int w, int nch, float maxv, ZephyrPa
         p->pred = (f2 & 2) ? 1 : 0;
         p->alpha_mode = (f2 & 4) ? 1 : 0;
         p->channels = (f2 & 8) ? 4 : 3;
-        p->gate_mode = ((f2 & 16) ? 1 : 0) | ((f2 & 32) ? 2 : 0) | ((f2 & 64) ? 4 : 0) | ((f2 & 128) ? 8 : 0) | ((vals[9] & 2) ? 16 : 0) | ((vals[9] & 8) ? 32 : 0) | ((vals[9] & 4) ? 64 : 0) | ((misc31 & 128) ? 128 : 0) | ((misc31 & 64) ? 256 : 0) | ((misc31 & 32) ? 512 : 0) | ((misc31 & 4) ? 1024 : 0) | ((misc31 & 16) ? 2048 : 0) | ((misc31 & 2) ? 4096 : 0) | ((misc31 & 8) ? 8192 : 0) | ((misc32 & 1) ? 16384 : 0) | ((misc32 & 2) ? 32768 : 0) | ((misc32 & 4) ? 65536 : 0) | ((misc32 & 8) ? 131072 : 0);
+        p->gate_mode = ((f2 & 16) ? 1 : 0) | ((f2 & 32) ? 2 : 0) | ((f2 & 64) ? 4 : 0) | ((f2 & 128) ? 8 : 0) | ((vals[9] & 2) ? 16 : 0) | ((vals[9] & 8) ? 32 : 0) | ((vals[9] & 4) ? 64 : 0) | ((misc31 & 128) ? 128 : 0) | ((misc31 & 64) ? 256 : 0) | ((misc31 & 32) ? 512 : 0) | ((misc31 & 4) ? 1024 : 0) | ((misc31 & 16) ? 2048 : 0) | ((misc31 & 2) ? 4096 : 0) | ((misc31 & 8) ? 8192 : 0) | ((misc32 & 1) ? 16384 : 0) | ((misc32 & 2) ? 32768 : 0) | ((misc32 & 4) ? 65536 : 0) | ((misc32 & 8) ? 131072 : 0) | ((misc32 & 16) ? 262144 : 0) | ((misc32 & 32) ? 524288 : 0);
     }
     return 1;
 }
@@ -1087,7 +1114,7 @@ static int encode_core(const ZephyrParams *p_in, const float *samples, size_t n,
     ZephyrParams p = *p_in;
     if (p.legacy) { p.depth = 8; p.channels = 3; p.pred = 0; p.alpha_mode = 0; p.gate_mode = 0; }
     if (p.depth != 16) p.depth = 8;
-    if ((p.gate_mode & (32 | 2048 | 8192 | 16384 | 32768 | 65536 | 131072)) && p.channels < 4) p.channels = 4;
+    if ((p.gate_mode & (32 | 2048 | 8192 | 16384 | 32768 | 65536 | 131072 | 262144 | 524288)) && p.channels < 4) p.channels = 4;
     if (p.pred) fprintf(stderr, "zephyr: warning: --pred is waveform-broken with the resize round trip (measured SNR -2dB vs phasor +13..21dB; logspec-only benefit). See CATALOG row154.\n");
     /* row126: FFT must be power-of-two >= 256 (header stores n_fft/256;
        radix-2 table needs pow2). Silent rc=-1 measured for --fft 768 --
@@ -1162,6 +1189,8 @@ static int encode_core(const ZephyrParams *p_in, const float *samples, size_t n,
     if (p.gate_mode & 32768) p.gate_mode |= 32; /* magma implies thermal RGBA */
     if (p.gate_mode & 65536) p.gate_mode |= 32; /* inferno implies thermal RGBA */
     if (p.gate_mode & 131072) p.gate_mode |= 32; /* turbo implies thermal RGBA */
+    if (p.gate_mode & 262144) p.gate_mode |= 32; /* row193 cubehelix implies thermal RGBA */
+    if (p.gate_mode & 524288) p.gate_mode |= 32; /* row193 plasma-canon implies thermal RGBA */
     float basin_win = (p.gate_mode & 1024) ? 50.0f : 100.0f;
     for (int k = 0; k < nb; ++k) {
         int y0, y1, b0, b1;
@@ -1326,6 +1355,8 @@ static int encode_core(const ZephyrParams *p_in, const float *samples, size_t n,
                         else if (p.gate_mode & 16384) viridis_rgb(dbn, &tr, &tg, &tb);
                         else if (p.gate_mode & 32768) magma_rgb(dbn, &tr, &tg, &tb);
                         else if (p.gate_mode & 65536) inferno_rgb(dbn, &tr, &tg, &tb);
+                        else if (p.gate_mode & 262144) cubehelix_rgb(dbn, &tr, &tg, &tb); /* row193 */
+                        else if (p.gate_mode & 524288) plasma_canon_rgb(dbn, &tr, &tg, &tb); /* row193 */
                         else if (p.gate_mode & 2048) cividis_rgb(dbn, &tr, &tg, &tb);
                         else plasma_rgb(dbn, &tr, &tg, &tb);
                         px[0] = (uint16_t)(tr * maxv + 0.5f);
@@ -1925,6 +1956,10 @@ static int decode_core(const ZephyrParams *p_in, const uint16_t *rgb, float *sam
                             ? zy_ramp_invert(inferno_rgb, imgp[0][ii], imgp[1][ii], imgp[2][ii])
                             : (p.gate_mode & 131072)
                             ? zy_ramp_invert(turbo_rgb, imgp[0][ii], imgp[1][ii], imgp[2][ii])
+                            : (p.gate_mode & 262144)
+                            ? zy_ramp_invert(cubehelix_rgb, imgp[0][ii], imgp[1][ii], imgp[2][ii])
+                            : (p.gate_mode & 524288)
+                            ? zy_ramp_invert(plasma_canon_rgb, imgp[0][ii], imgp[1][ii], imgp[2][ii])
                             : (p.gate_mode & 16384)
                             ? viridis_invert(imgp[0][ii], imgp[1][ii], imgp[2][ii])
                             : (p.gate_mode & 2048)

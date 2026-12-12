@@ -5418,7 +5418,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--rgba")) p.channels = 4;
         else if (!strcmp(argv[i], "--alpha-resid")) { p.alpha_mode = 1; p.channels = 4; }
         else if (!strcmp(argv[i], "--pred")) p.pred = 1;
-        else if (!strcmp(argv[i], "--gate") && i + 1 < argc) { p.gate_mode = atoi(argv[++i]); if (p.gate_mode & (32 | 2048 | 8192 | 16384 | 32768 | 65536 | 131072)) p.channels = 4; }
+        else if (!strcmp(argv[i], "--gate") && i + 1 < argc) { p.gate_mode = atoi(argv[++i]); if (p.gate_mode & (32 | 2048 | 8192 | 16384 | 32768 | 65536 | 131072 | 262144 | 524288)) p.channels = 4; }
         else if (!in) in = argv[i];
         else if (!out) out = argv[i];
     }
