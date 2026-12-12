@@ -1,4 +1,4 @@
-# HANDOFF — Zephyr work moves to the laptop agent (2026-12-11)
+# HANDOFF — Zephyr current state (synced through row187, 2026-12-11)
 
 You are taking over **WuBuZephyr**: a C11 audio↔image codec. Audio is encoded
 as spectrogram tiles (exact STFT map, Griffin-Lim decode) inside GAAD poster
@@ -7,7 +7,7 @@ phones, printers, chat-app recompression (JPEG/WebP/JXL/AVIF), and simulated
 phone photos (`rectify`: QR-finder homography + recovery ladder). Fidelity
 tiers range from exact per-tile files (waveform-exact) through GF(256) parity
 repair to JPEG-survivable grey spectral posters. Full measured record:
-`docs/CATALOG.md` (rows 1–148, every claim has a measurement).
+`docs/CATALOG.md` (rows 1–187, every claim has a measurement).
 
 ## Repo / build / test (verified commands)
 
@@ -42,7 +42,7 @@ repair to JPEG-survivable grey spectral posters. Full measured record:
   ladder), `atmos-encode/decode`, `quat-encode/decode`, `quat-vision`.
 - `c11/zephyr_png.c` — own PNG writer/reader. **Write paths are fclose-
   checked (row110): never bypass `zephyr_png_write_gen`/`zy_close_write`.**
-- `docs/CATALOG.md` rows 1–148 are the ground truth. `docs/STRATEGIES.md`
+- `docs/CATALOG.md` rows 1–187 are the ground truth. `docs/STRATEGIES.md`
   tiers, `docs/IMAGE_COMPRESSION.md` gauntlet, `docs/AUDIT_25.md`,
   `docs/SELF_IMPROVEMENT_25.md` process record. README “Current state”
   section is kept in sync.
@@ -61,47 +61,52 @@ snap-verify all corners → threshold retries → local-normalization retry
 
 ## Known limits (tracked, do not rediscover)
 
-- ~~hardsim XFAIL~~ FIXED row117: TL corner + all 4 mids glare-destroyed,
-  TL quadrant won by a content impostor. The fundamentally-better matcher
-  is the perspective-aware Jacobian template audit (per-corner homography
-  Jacobian scoring + affine-first multi-site recovery, gated on any settled
-  corner <0.6). hardsim + scen_gradient promoted to `check` (suite 13 PASS,
-  only scen_motion XFAIL remains).
-- ~~scen_motion XFAIL~~ was a generator bug, FIXED row118 (FFT-conv in
-  scenarios.py destroyed the poster; shift-average now). True boundary:
-  len17 passes exact, len21 fails. Motion sims are pass-level checks.
-- QR timing tracks measured NEGATIVE (detection pollution), removed row113.
+- Arbitrary-angle whole-photo rotation (30/45/60/120°) fails loud by
+  design envelope (rows147-148: hull rescue adopts wrong quad, audit
+  abstains; double-resampled rotations destroyed even when un-rotated
+  exactly). Exact 90/270 work via label normalization. Loud fail is correct.
+- Rolling shutter: warp-plane correction shipped (row182, median-profile
+  estimator) -- corrects grid-class warps; safety-abstains on golden
+  warps (row183 envelope). Photo-plane shear >=17px breaks finder stage.
+- Composite decode recovers spectral envelope, not waveform phase.
+  JPEG 4:2:0 kills phasor/thermal-alpha; grey gate is the JPEG tier
+  (row168: jsafe/g64 invariant Q40-95; YCbCr best waveform compromise).
+- Fractal mini OFF by default (row178: measured harmful to composite
+  decode 4.261 vs 1.292; ZY_GAAD_MINI=1 aesthetic only).
+- Golden layout caps ~35s@res512 (row156 hard COLA caps, loud fail);
+  hilbert/grid for long audio (300s verified row157/179).
+- Quat posters are digital-native (row167): photo recovery needs a
+  margin/schema bridge, deferred. Mono gaad posters = photo path.
+- Wrong-sidecar rectify warps to sidecar canvas (documented row112);
+  BCH format block (row119, plausibility-gated row181) now flags it
+  on warped photos.
 - Upfront local-normalization and Otsu both regressed benign sims; only
   failure-triggered retries are safe. Pattern: **every rectify change must
   pass the full suite**; generated sims repeatedly exposed gaps that
   hand-made sims masked (rows106/107/115).
-- Composite decode recovers spectral envelope, not waveform phase.
-  JPEG 4:2:0 kills phasor/thermal-alpha; grey gate is the JPEG tier.
-- Wrong-sidecar rectify silently warps to the sidecar canvas (user error,
-  documented row112).
 
-## Open queue (suggested order)
+## Open queue (measured frontier, row187)
 
-1. Promote scen_* suite checks if not yet landed; keep suite green.
-2. ~~hardsim + scen_gradient: impostor-corner detection~~ DONE row117:
-   per-corner homography-Jacobian template scoring (skew 0.28 -> 0.94,
-   kills the false-fire) + affine-first multi-site recovery. Queue
-   renumbered by the next agent.
-3. ~~Motion-blur scenario at len 9 as a pass-level sim~~ DONE row118
-   (generator bug; len9/13/17 all pass exact, boundary at len21).
-   Deblur search BUILT row129 (failure-path acceptance search; envelope
-   L<=65 row132).
-4. ~~BCH-style format-info block in the margin~~ DONE row119: BCH(63,39)
-   t=4, two margin strips, rectify cross-checks canvas/gate/res/depth
-   (wrong-sidecar now detectable same-margin; different-margin = unreadable).
-   BM decoder had an -O2-hang UB bug (1-based indexing) -- fixed 0-based.
-5. ~~Generative-image minting experiment~~ SPEC'D row120 (research only):
-   functional-pattern force-integration + module-centre contrast invariant
-   (DiffQRCoder/Text2QR/GladCoder). No model run: no local SD/GPU here,
-   hosted image APIs barred by standing rules for minted media.
-6. Continue the devil's-advocate rows: every load-bearing claim gets a
-   negative control (wrong sidecar, 100× canvas, K=32 parity subsets,
-   disk-full writes — rows109–112 are the pattern).
+1. Native suites: `python suite_tmp/work/run_suite.py <exe>` -> 18/18.
+   Upstream `tools/rectify_suite.sh` needs the Linux assets path;
+   Windows runner is the working gate.
+2. GPU FFT is PRODUCTION default-on (rows160-161: HOST_CACHED fix;
+   zy_vk_fft_rows in Wiener path; ZY_NO_GPUFFT=1 / ZY_NOVULKAN=1
+   controls; GPU radial row144). Spike success != production success
+   (row160 ABI bugs) -- always A/B the binary.
+3. Poster guidance (rows172-180, mini-off matrix): golden-time ->
+   --mixed-res (photo chain 1.549 best); hilbert -> uniform or mixed
+   (equivalent; 300s flat 1.221 / photo 1.692); always --print-margin
+   for photo path. Rescue layers: exact tiles (fidelity) -> octave
+   companions (leaf occlusion, row175) -> GF parity (file loss,
+   bit-exact row176) -> composite (photo survival).
+4. Devil's-advocate rows continue: every load-bearing claim gets a
+   negative control (wrong sidecar, over-limit damage, destroyed
+   strips -- rows109-112/181 pattern). BCH false-accept rate ~3.8% of
+   random words (row181) -- never trust a lone decode as an oracle.
+5. Deferred, honestly bounded: quat photo bridge (row167),
+   arbitrary-angle rotation (rows147-148), RS on golden warps
+   (row183), pred-mode redesign (row154, logspec-only + loud warn).
 
 ## House rules that bit us (learned the hard way)
 

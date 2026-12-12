@@ -229,7 +229,7 @@ Env knobs (decode): `ZY_GL_TOL` (early-stop tolerance, default 0.01),
 `ZY_DEBUG_FLUX=1` (onset diagnostics; output-neutral since the audit),
 `ZY_RECTIFY_BLUR=1` (halftone descreen pre-blur for rectify).
 
-## Current state (measured, catalog rows 25-112)
+## Current state (measured, catalog rows 25-187)
 
 Every v2 tile now carries **vision furniture** in decoder-free zones
 (zero measured damage: test SNRs and legacy bytes identical):
@@ -242,15 +242,17 @@ Poster layouts in `gaad-shapes` (per-tile exact PNGs + JSON sidecar;
 composite is the map, tiles are the data):
 
 - **golden cascade** (default): φ-guillotine subdivision, golden-*time*
-  durations, fractal-mini whole-canvas embedded in the smallest leaf.
+  durations. (Fractal-mini whole-canvas embedding exists but is OPT-IN:
+  measured harmful to composite decode, row178.)
 - **`--hilbert`**: pow2 grid in Hilbert-curve order — measured best
   locality on real music (corr 0.304 vs row-major 0.066), path-continuous.
   `--hilbert N`: arbitrary cell count (aspect-fit grid in downmapped
   curve order; clamped to leaf cap and audio duration).
-- **`--mixed-res`**: per-leaf 256/512/1024 matched to leaf display size
-  (compact 8px-header layout makes res256 tiles decodable; res128 is a
-  documented ~0 dB thumbnail limit, not an audio tier).
-- **`--octave`**: hi-res 1024 companion file per tile (+5.7…+7.5 dB).
+- **`--mixed-res`**: per-leaf tile res matched to leaf display size over
+  the full 256..8192 ladder (row126-127); halves golden composite loss
+  (row172). Resolutions and FFT sizes self-describe in tile headers.
+- **`--octave`**: next-rung companion file per tile; rescues occluded
+  leaves in gaad-decode fallback (verified row175).
 - **`--print-margin N`**: quiet zone + QR-style corner/mid-edge finders,
   edge ticks, step bars — for phone-photo recovery (`rectify`).
 - **`--parity K`**: GF(256) Vandermonde parity files (K≤32); `gaad-repair`
